@@ -973,7 +973,7 @@ static MISSING_ROLE_WARN: std::sync::Mutex<Option<std::collections::HashSet<Stri
 fn warn_preview(cluster: &str) -> String {
     let mut out: String = cluster.chars().take(16).collect();
     if cluster.chars().nth(16).is_some() {
-        out.push('…');
+        out.push_str("…");
     }
     out
 }

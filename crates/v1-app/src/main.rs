@@ -98,6 +98,54 @@ fn data_dir() -> PathBuf {
     base.join("v1")
 }
 
+/// The UI's fonts: the bundled Latin family, plus the system's East Asian faces. The bundled
+/// family has no CJK glyphs, and outside macOS the engine draws a script only with a face the
+/// host registers for it, so without these Japanese (and Chinese or Korean) text vanishes from
+/// the interface instead of rendering.
+#[cfg(windows)]
+fn ui_fonts() -> Fonts {
+    use dream::ui::font::{FontId, ScriptRole};
+
+    fn first_font(fonts: &mut Fonts, dir: &Path, names: &[&str]) -> Option<FontId> {
+        names
+            .iter()
+            .find_map(|name| fonts.load_file(dir.join(name)).ok())
+    }
+
+    let mut fonts = Fonts::bundled();
+    let windows = std::env::var_os("WINDIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let fonts_dir = windows.join("Fonts");
+    // A Japanese face carries Han and kana together, which is what mixed Japanese text needs.
+    // These are the faces a desktop Windows install ships, best-looking first.
+    if let Some(face) = first_font(
+        &mut fonts,
+        &fonts_dir,
+        &[
+            "YuGothR.ttc",
+            "YuGothM.ttc",
+            "meiryo.ttc",
+            "msgothic.ttc",
+            "msyh.ttc",
+            "simsun.ttc",
+        ],
+    ) {
+        fonts.set_script_font(ScriptRole::Han, face);
+        fonts.set_script_font(ScriptRole::Kana, face);
+    }
+    // Hangul is a script of its own; Malgun Gothic is the Korean face Windows installs.
+    if let Some(face) = first_font(&mut fonts, &fonts_dir, &["malgun.ttf", "malgunbd.ttf"]) {
+        fonts.set_script_font(ScriptRole::Hangul, face);
+    }
+    fonts
+}
+
+#[cfg(not(windows))]
+fn ui_fonts() -> Fonts {
+    Fonts::bundled()
+}
+
 /// Events outside winit's own, delivered to the UI thread from background callbacks. The media
 /// controls send their transport buttons this way, since SMTC raises them on a COM thread.
 #[derive(Debug)]
@@ -361,13 +409,19 @@ impl ApplicationHandler<UserEvent> for Host {
         self.scale = window.scale_factor() as f32;
         // This app draws no 3D scene, so FSR has nothing to upscale and its sharpening only
         // fights the UI shader's own edge smoothing. Native resolution, no post AA.
-        let renderer = Renderer::new(
+        //
+        // A 2D UI gains nothing from a discrete GPU, so a hybrid laptop is asked for the
+        // integrated one: the same frames for a fraction of the power and heat. A machine with
+        // only a discrete GPU, or with no integrated one, still gets its usual device.
+        let renderer = Renderer::new_with_options(
             Arc::clone(&window),
             dream::DEFAULT_SCENE_WGSL,
             dream::settings::Settings {
                 aa: dream::settings::AaMode::None,
                 ..Settings::default()
             },
+            dream::ui::render::UiBlend::default(),
+            dream::gfx::GpuPreference::LowPower,
         );
         boot_mark("renderer ready");
         // `V1_MEM=1` prints the UI renderer's own GPU allocations, to keep an eye on the app-side
@@ -381,7 +435,7 @@ impl ApplicationHandler<UserEvent> for Host {
             eprintln!("ui gpu allocations {:.1} MB", ui as f64 / (1024.0 * 1024.0));
         }
         self.renderer = Some(renderer);
-        self.ui = Some(Ui::new(Fonts::bundled(), AtlasConfig::default()));
+        self.ui = Some(Ui::new(ui_fonts(), AtlasConfig::default()));
         boot_mark("fonts and ui ready");
         self.window = Some(window);
         // Know the refresh rate before the first frame, so startup motion is paced correctly.
@@ -659,6 +713,16 @@ impl ApplicationHandler<UserEvent> for Host {
     }
 }
 
+/// The working-set trim policy. A quiet second and a half is enough for a scroll to settle, so the
+/// cold driver and loader pages go back to the OS sooner than the engine's five-second default.
+/// Warm-up and the once-per-quiet-period rule are the engine's.
+fn idle_trim() -> dream::memory::IdleTrim {
+    dream::memory::IdleTrim::with_timing(
+        std::time::Duration::from_millis(1500),
+        dream::memory::IdleTrim::DEFAULT_WARMUP,
+    )
+}
+
 /// How often a frame is drawn while the app waits on the network. A floor on the time between
 /// frames, not a target to reach. (Motion uses [`Host::frame_period`]; playback uses
 /// [`Host::playback_period`].)
@@ -735,7 +799,7 @@ impl Host {
                 renderer.trim_memory();
             }
             self.trim_memory("hidden");
-            self.memory = dream::memory::IdleTrim::new();
+            self.memory = idle_trim();
         } else {
             self.memory.activity(Instant::now());
             self.redraw_request();
@@ -1436,7 +1500,7 @@ fn main() {
         display_hz_at: Instant::now(),
         hand_cursor: false,
         occluded: false,
-        memory: dream::memory::IdleTrim::new(),
+        memory: idle_trim(),
         hidden_applied: false,
         proxy,
         pending_update: None,

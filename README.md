@@ -20,8 +20,9 @@ Windows is the current target. macOS is planned (Apple Silicon + Metal); Linux i
 - Windows 10/11 on x86-64
 - Stable Rust (validated with Rust 1.96.1; the workspace includes Rust 2024 crates and current dependency versions)
 - A GPU with Vulkan 1.3
-- To run from source: `ffmpeg` and `ffprobe` on `PATH`, or set `DREAM_FFMPEG` and `DREAM_FFPROBE`.
-  The Windows installer includes them.
+- To run from source: `ffmpeg` and `ffprobe` on `PATH`, set `DREAM_FFMPEG` and `DREAM_FFPROBE`,
+  or copy both programs into an `ffmpeg\` folder beside `v1.exe` (the layout the installer uses).
+  The Windows installer always bundles them in that folder.
 
 ## Install
 

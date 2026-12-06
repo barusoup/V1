@@ -3,7 +3,7 @@
 //! A [`GpuTexture`] is self-contained: image, view, sampler and a descriptor
 //! set allocated from its own layout. The layout is structurally the standard
 //! texture set (binding 0 = combined image sampler, fragment stage), so a
-//! pipeline built with [`create_texture_set_layout`] can bind any
+//! pipeline built with `create_texture_set_layout` can bind any
 //! [`GpuTexture`]'s set directly — see that function's docs for the contract.
 //!
 //! Images stay in `GENERAL` layout after upload, matching the engine-wide

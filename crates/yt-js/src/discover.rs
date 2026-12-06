@@ -62,9 +62,12 @@ pub fn discover(src: &str) -> Result<Entries, DiscoverError> {
 }
 
 /// `x=D1(o1,k1,H(oh,kh,obj.s))` followed, somewhere later, by `....set-like(sp, D2(o2,k2,x))`.
+/// Identifiers may carry `$` (current builds use names like `$p`), so `\w` alone is not enough.
 fn signature_pipeline(src: &str) -> Result<SigPipeline, DiscoverError> {
-    let first_re = Regex::new(r"(\w+)=(\w+)\((\d+),(\d+),(\w+)\((\d+),(\d+),\w+\.s\)\)")
-        .expect("static regex");
+    let first_re = Regex::new(
+        r"([\w$]+)=([\w$]+)\((\d+),(\d+),([\w$]+)\((\d+),(\d+),[\w$]+\.s\)\)",
+    )
+    .expect("static regex");
     for caps in first_re.captures_iter(src) {
         let var = &caps[1];
         let first = Call {
@@ -90,7 +93,8 @@ fn signature_pipeline(src: &str) -> Result<SigPipeline, DiscoverError> {
 
 /// The call that feeds `var` into the setter: `[..](name, D2(o2,k2,var))`.
 fn second_call(src: &str, var: &str) -> Option<Call> {
-    let re = Regex::new(r"\[\w+\[\d+\]\]\(\w+,(\w+)\((\d+),(\d+),(\w+)\)\)").expect("static regex");
+    let re = Regex::new(r"\[[\w$]+\[\d+\]\]\([\w$]+,([\w$]+)\((\d+),(\d+),([\w$]+)\)\)")
+        .expect("static regex");
     let found = re.captures_iter(src).find(|caps| &caps[4] == var)?;
     Some(Call {
         name: found[1].to_owned(),
@@ -101,7 +105,7 @@ fn second_call(src: &str, var: &str) -> Option<Call> {
 
 /// `new g.<class>(<something>.url,!0)`. Only the class name matters here.
 fn url_class(src: &str) -> Option<String> {
-    let re = Regex::new(r"new \w+\.(\w+)\(\w+\.url,!0\)").expect("static regex");
+    let re = Regex::new(r"new [\w$]+\.([\w$]+)\([\w$]+\.url,!0\)").expect("static regex");
     re.captures(src).map(|c| c[1].to_owned())
 }
 
@@ -152,6 +156,39 @@ mod tests {
         );
         assert_eq!(e.url_class, "Qv");
         assert_eq!(e.sts, Some(20753));
+    }
+
+    /// Current builds name the decrypt functions with `$`, as in `l=$p(1,898,aa(4,7316,k.s))`.
+    #[test]
+    fn finds_a_pipeline_whose_names_carry_dollars() {
+        let src = r#"
+            c$a=function(a,b,c,d){for(let k of c){if(k.s){var f=c,h=k.sp;let l=$p(1,898,aa(4,7316,k.s));f[w[19]](h,tk(16,4471,l))}}};
+            var u=new g.Tb(k.url,!0);
+            var cfg={signatureTimestamp:20788};
+        "#;
+        let e = discover(src).expect("entries");
+        assert_eq!(
+            e.sig,
+            SigPipeline {
+                helper: Call {
+                    name: "aa".into(),
+                    op: 4,
+                    key: 7316,
+                },
+                first: Call {
+                    name: "$p".into(),
+                    op: 1,
+                    key: 898,
+                },
+                second: Call {
+                    name: "tk".into(),
+                    op: 16,
+                    key: 4471,
+                },
+            }
+        );
+        assert_eq!(e.url_class, "Tb");
+        assert_eq!(e.sts, Some(20788));
     }
 
     #[test]
