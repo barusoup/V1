@@ -53,7 +53,7 @@ pub struct IdleTrim {
 
 impl IdleTrim {
     /// Default quiet period before an idle trim.
-    pub const DEFAULT_IDLE: Duration = Duration::from_millis(1500);
+    pub const DEFAULT_IDLE: Duration = Duration::from_millis(5000);
     /// Default delay after the first activity before the warm-up trim.
     pub const DEFAULT_WARMUP: Duration = Duration::from_millis(2000);
 

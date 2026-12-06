@@ -296,8 +296,8 @@ impl AcquireWorker {
         state.reply.take()
     }
 
-    /// Start a fresh thread after a [`Self::shutdown`] (swapchain rebuild).
-    /// The worker spawns lazily on the next [`Self::request`].
+    /// Start a fresh thread after a [`Self::shutdown`] (no-op: `request`
+    /// spawns lazily when the next frame actually acquires).
     pub(super) fn respawn(&mut self) {}
 }
 

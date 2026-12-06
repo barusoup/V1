@@ -41,17 +41,26 @@ Section "Install"
   File "${ROOT}\NOTICE"
   File "${ROOT}\THIRD-PARTY-LICENSES.md"
 
-  ; FFmpeg and ffprobe, staged by the release workflow. The app finds them in this folder. An
-  ; update over an existing install keeps the copies already there, so the click-to-restart path
-  ; does not rewrite a few hundred megabytes of media tools.
-  IfFileExists "$INSTDIR\ffmpeg\ffmpeg.exe" 0 ffmpeg_missing
-  IfFileExists "$INSTDIR\ffmpeg\ffprobe.exe" 0 ffmpeg_missing
+  ; FFmpeg and ffprobe, staged by the release workflow. The app finds them in this folder.
+  ; The folder is replaced only when the pinned build changes, so the click-to-restart update does
+  ; not rewrite a few hundred megabytes of media tools. A marker names the pin that is actually
+  ; installed, so a stale or half-written copy from an older release is repaired rather than kept.
+  !ifndef FFMPEG_TAG
+    !define FFMPEG_TAG "unversioned"
+  !endif
+  IfFileExists "$INSTDIR\ffmpeg\bundle-${FFMPEG_TAG}.txt" 0 ffmpeg_install
+  IfFileExists "$INSTDIR\ffmpeg\ffmpeg.exe" 0 ffmpeg_install
+  IfFileExists "$INSTDIR\ffmpeg\ffprobe.exe" 0 ffmpeg_install
   Goto ffmpeg_ready
-  ffmpeg_missing:
+  ffmpeg_install:
+    RMDir /r "$INSTDIR\ffmpeg"
     SetOutPath "$INSTDIR\ffmpeg"
     File "${ROOT}\build\ffmpeg\ffmpeg.exe"
     File "${ROOT}\build\ffmpeg\ffprobe.exe"
     File "/oname=LICENSE-FFmpeg.txt" "${ROOT}\build\ffmpeg\LICENSE.txt"
+    FileOpen $0 "$INSTDIR\ffmpeg\bundle-${FFMPEG_TAG}.txt" w
+    FileWrite $0 "${FFMPEG_TAG}$\r$\n"
+    FileClose $0
   ffmpeg_ready:
     SetOutPath "$INSTDIR"
 

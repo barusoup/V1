@@ -58,8 +58,8 @@ jobs:
       - name: Fetch FFmpeg (LGPL build, pinned and checksummed)
         shell: pwsh
         run: |
-          $url = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-17-12-40/ffmpeg-n9.0.2-57-gd838f9f9ae-win64-lgpl-9.0.zip"
-          $sha256 = "219edf130456945dec2e7e8b176026a94bc1008b81c4c1cd6d64c5e55f9213fa"
+          $url = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-06-12-40/ffmpeg-n9.1-12-g79619c55e3-win64-lgpl-9.1.zip"
+          $sha256 = "e63f2f13411715e135e0d2c54c244d836f3bec2541f578c89fa6c6312c89e03e"
           New-Item -ItemType Directory -Force build\ffmpeg-download | Out-Null
           $zip = "build\ffmpeg-download\ffmpeg.zip"
           Invoke-WebRequest -Uri $url -OutFile $zip
@@ -77,7 +77,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
-          & "C:\Program Files (x86)\NSIS\makensis.exe" "/DVERSION=$env:VERSION" (Resolve-Path installer\V1.nsi).Path
+          & "C:\Program Files (x86)\NSIS\makensis.exe" "/DVERSION=$env:VERSION" "/DFFMPEG_TAG=autobuild-2026-12-06-12-40" (Resolve-Path installer\V1.nsi).Path
           if ($LASTEXITCODE -ne 0) { throw "makensis failed" }
 
       - name: Upload Windows installer
