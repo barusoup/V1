@@ -2,7 +2,7 @@
 //! and seeks. It has no GPU dependency; [`crate::VideoPlayer`] is the thin GPU
 //! wrapper.
 
-use crate::audio::AudioOutput;
+use crate::audio::{AudioOutput, DeviceWatch};
 use crate::clock::Clock;
 use crate::error::{Error, Result};
 use crate::geom::fit_box;
@@ -213,6 +213,10 @@ pub struct Player {
     /// The device could not be opened once; do not pay for the attempt again
     /// on every seek.
     audio_unavailable: bool,
+    /// Notices a new system default output device while a track plays.
+    watch: DeviceWatch,
+    /// The watcher epoch this player has already acted on.
+    device_epoch: u64,
     volume: f32,
     muted: bool,
     /// The five band gains in dB, so a repeated call does not cross threads.
@@ -289,6 +293,8 @@ impl Player {
         }
         let volume = 1.0;
         let hwaccel = options.hwaccel;
+        let watch = DeviceWatch::start();
+        let device_epoch = watch.epoch();
         let mut player = Self {
             source,
             tools: tools.clone(),
@@ -306,6 +312,8 @@ impl Player {
             exact_once: false,
             audio: None,
             audio_unavailable: false,
+            watch,
+            device_epoch,
             volume,
             muted: false,
             eq: [0.0; 10],
@@ -493,6 +501,11 @@ impl Player {
     pub fn poll(&mut self, now: Instant) -> Option<Frame> {
         if self.failure.is_some() {
             return None;
+        }
+        let epoch = self.watch.epoch();
+        if epoch != self.device_epoch {
+            self.device_epoch = epoch;
+            self.follow_default_device(now);
         }
         self.apply_seek(now);
         self.sync_audio_clock(now);
@@ -695,6 +708,91 @@ impl Player {
         let rate = u64::from(audio.rate());
         let at_ms = session.start_ms + (played * 1000 / rate.max(1)) as i64;
         self.clock.set(at_ms, now);
+    }
+
+    /// Move the sound to the system's new default output device without stopping the track.
+    /// The device is rebuilt and the audio decoder restarts at the current position; the
+    /// video, the clock, the volume, the mute and the equalizer all carry over.
+    fn follow_default_device(&mut self, now: Instant) {
+        if !self.options.audio || !self.info.has_audio || self.ended || self.failure.is_some() {
+            return;
+        }
+        // Only a session that is already playing sound has an output to move. One that never
+        // opened (no device at all) is left for the next track to try.
+        if self.session.is_none() || self.audio.is_none() {
+            return;
+        }
+        let Some(output) = AudioOutput::open() else {
+            return;
+        };
+        // The default can move again while the device opens; if it came back to the same
+        // endpoint, there is nothing to change.
+        if self
+            .audio
+            .as_ref()
+            .is_some_and(|audio| audio.device_name() == output.device_name())
+        {
+            return;
+        }
+        let position = self.clock.position(now).max(0);
+        self.adopt_output(output, position);
+    }
+
+    /// Replace the output device and restart the audio decoder at `position_ms` on it. The
+    /// old device's stream and decoder go first, so only one of each is ever live.
+    fn adopt_output(&mut self, output: AudioOutput, position_ms: i64) {
+        let Some(was_running) = self.session.as_ref().map(|session| session.audio_running) else {
+            return;
+        };
+        let tools = self.tools.clone();
+        let source = self.source.clone();
+
+        // Bumping the old ring's generation is what tells its feeder thread to stop; the
+        // decoder goes to the reaper so its process is not waited for here.
+        if let Some(session) = self.session.as_mut()
+            && let Some(decoder) = session.audio.take()
+        {
+            retire(DeadStreams {
+                video: None,
+                audio: Some(decoder),
+            });
+        }
+        if let Some(old) = self.audio.take() {
+            old.shared().set_running(false);
+            old.shared().reset();
+        }
+
+        let shared = output.shared();
+        shared.set_volume(self.volume);
+        shared.set_muted(self.muted);
+        shared.set_equalizer(self.eq);
+        let generation = shared.reset();
+        let channels = output.channels();
+        let mut decoder = match spawn_audio(&tools, &source, position_ms, output.rate(), channels) {
+            Ok(mut stream) => match stream.stdout() {
+                Some(stdout) => {
+                    let feeder = std::sync::Arc::clone(&shared);
+                    std::thread::spawn(move || feed_audio(stdout, feeder, generation, channels));
+                    Some(stream)
+                }
+                None => None,
+            },
+            Err(error) => {
+                self.warning = Some(format!("audio decoder did not start: {error}"));
+                None
+            }
+        };
+        self.audio = Some(output);
+        self.audio_unavailable = false;
+        if let Some(session) = self.session.as_mut() {
+            session.audio = decoder.take();
+            // The played-frame count restarts with the new decoder, so the clock is measured
+            // from here instead of from the start of the track.
+            session.start_ms = position_ms;
+            session.last_played = 0;
+            session.audio_running = was_running && session.audio.is_some();
+            shared.set_running(session.audio_running);
+        }
     }
 
     fn apply_seek(&mut self, now: Instant) {

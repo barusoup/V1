@@ -49,3 +49,13 @@ that `MediaInfo` would have said from the caller. v1 uses it for streams from it
 Without a probe a dead source no longer fails at open, so `check_end` now reports an audio-only
 session that drained without one frame ever played as a failure ("The audio stream gave no sound",
 with the decoder's own message when it has one) instead of as a track that ended at once.
+
+## Also added: following the default output device
+
+A player opens its CPAL stream once and keeps it, so switching the system's default output device
+used to move the sound only when the next track opened a new player. `src/audio.rs` now starts one
+watcher thread per process that reads the default device's name once a second and bumps an epoch
+counter when it changes; `Player::poll` reads that counter (a single relaxed atomic load) and, on a
+change, opens the new device, restarts the audio decoder at the current position on it and drops
+the old stream. The video, clock, volume, mute and equalizer carry over unchanged, and the
+device is never enumerated on the caller's thread.

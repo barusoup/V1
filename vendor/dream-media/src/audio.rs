@@ -7,8 +7,8 @@
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 
 use crate::equalizer::{Eq, EqGains};
 use std::time::Duration;
@@ -26,9 +26,21 @@ pub(crate) struct AudioOutput {
     shared: Arc<AudioShared>,
     rate: u32,
     channels: u16,
+    /// The endpoint's name, so a player can tell whether the device it opened is still the
+    /// system default or another one has taken over.
+    name: String,
 }
 
 impl AudioOutput {
+    /// The name of the system's current default output device, or `None` when there is no
+    /// output device at all. Opens and drops a device handle, which costs a millisecond or
+    /// so and touches COM on Windows: the watcher thread calls it, not a player's caller.
+    pub(crate) fn default_device_name() -> Option<String> {
+        cpal::default_host()
+            .default_output_device()
+            .and_then(|device| device.name().ok())
+    }
+
     /// Open the default output device at its preferred configuration.
     /// `None` means there is no usable device; video still plays silently on
     /// the wall clock.
@@ -38,26 +50,28 @@ impl AudioOutput {
         std::thread::Builder::new()
             .name("dream-media-audio".into())
             .spawn(move || {
-                let Some((stream, shared, rate, channels)) = Self::open_stream() else {
+                let Some((stream, shared, rate, channels, name)) = Self::open_stream() else {
                     let _ = ready_tx.send(None);
                     return;
                 };
-                let _ = ready_tx.send(Some((shared, rate, channels)));
+                let _ = ready_tx.send(Some((shared, rate, channels, name)));
                 let _ = stop_rx.recv();
                 drop(stream);
             })
             .ok()?;
-        let (shared, rate, channels) = ready_rx.recv().ok()??;
+        let (shared, rate, channels, name) = ready_rx.recv().ok()??;
         Some(Self {
             _stop: stop_tx,
             shared,
             rate,
             channels,
+            name,
         })
     }
 
-    fn open_stream() -> Option<(Stream, Arc<AudioShared>, u32, u16)> {
+    fn open_stream() -> Option<(Stream, Arc<AudioShared>, u32, u16, String)> {
         let device = cpal::default_host().default_output_device()?;
+        let name = device.name().unwrap_or_default();
         let supported = device.default_output_config().ok()?;
         let format = supported.sample_format();
         let config = supported.config();
@@ -166,7 +180,7 @@ impl AudioOutput {
             _ => return None,
         };
         stream.play().ok()?;
-        Some((stream, shared, rate, channels))
+        Some((stream, shared, rate, channels, name))
     }
 
     pub(crate) fn rate(&self) -> u32 {
@@ -177,8 +191,61 @@ impl AudioOutput {
         self.channels
     }
 
+    /// The name of the device this output is playing on.
+    pub(crate) fn device_name(&self) -> &str {
+        &self.name
+    }
+
     pub(crate) fn shared(&self) -> Arc<AudioShared> {
         Arc::clone(&self.shared)
+    }
+}
+
+/// How often the watcher looks for a new default output device.
+const DEVICE_WATCH_INTERVAL: Duration = Duration::from_millis(1000);
+
+/// Watches the system's default output device for the whole process, on a thread of its own.
+///
+/// Following the default live means noticing when it changes while a track plays, and device
+/// enumeration is both too expensive to run from a frame loop and unwelcome on a caller's
+/// thread on Windows, where it initializes COM. A player reads [`DeviceWatch::epoch`], one
+/// relaxed atomic load per poll, and rebuilds its output only when the number moves.
+pub(crate) struct DeviceWatch {
+    epoch: Arc<AtomicU64>,
+}
+
+impl DeviceWatch {
+    /// The process-wide watcher, started on first use.
+    pub(crate) fn start() -> Self {
+        static EPOCH: OnceLock<Arc<AtomicU64>> = OnceLock::new();
+        let epoch = Arc::clone(EPOCH.get_or_init(|| {
+            let epoch: Arc<AtomicU64> = Arc::new(AtomicU64::new(0));
+            let watched = Arc::clone(&epoch);
+            // A watcher that cannot start leaves the epoch at zero: playback works exactly as
+            // before, it just does not follow the default device.
+            let _ = std::thread::Builder::new()
+                .name("dream-media-devices".into())
+                .spawn(move || watch_default_device(watched));
+            epoch
+        }));
+        Self { epoch }
+    }
+
+    /// A number that changes whenever the default output device does.
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Relaxed)
+    }
+}
+
+fn watch_default_device(epoch: Arc<AtomicU64>) {
+    let mut last = AudioOutput::default_device_name();
+    loop {
+        std::thread::sleep(DEVICE_WATCH_INTERVAL);
+        let name = AudioOutput::default_device_name();
+        if name != last {
+            last = name;
+            epoch.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
