@@ -36,6 +36,12 @@ const EXACT_FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(60);
 const AUDIO_POLL: Duration = Duration::from_millis(10);
 /// Poll cadence for an audio-only tail.
 const AUDIO_TAIL_POLL: Duration = Duration::from_millis(50);
+/// How long a failed move to a new default output device waits before retrying. Opening a
+/// device costs a thread spawn, so retrying on every poll would spin while a switch settles.
+const DEVICE_RETRY_AFTER: Duration = Duration::from_secs(1);
+/// Failed moves to a new default output device are retried this many times (about five
+/// seconds of retries) before the epoch settles anyway.
+const DEVICE_MAX_ATTEMPTS: u32 = 4;
 
 const NO_FRAME: &str = "This video could not be decoded";
 const NO_AUDIO_DEVICE: &str = "No audio output device is available";
@@ -217,6 +223,17 @@ pub struct Player {
     watch: DeviceWatch,
     /// The watcher epoch this player has already acted on.
     device_epoch: u64,
+    /// The epoch whose move is still landing, and how often it has been tried. A move that
+    /// fails while the system is mid-switch (the new device cannot be opened yet, its decoder
+    /// does not start yet) stays pending instead of being forgotten: the epoch only settles
+    /// once the move lands, or after a few tries so a permanently dead source is not retried
+    /// forever. Forgetting a half-finished move strands the player on a device that has since
+    /// gone away, silent, until the next track happens to open a fresh stream.
+    device_pending: u64,
+    device_attempts: u32,
+    /// Earliest time the pending move may be retried; opening a device spawns a thread, so a
+    /// failed move waits instead of spinning on every poll.
+    device_next_retry: Instant,
     volume: f32,
     muted: bool,
     /// The five band gains in dB, so a repeated call does not cross threads.
@@ -314,6 +331,9 @@ impl Player {
             audio_unavailable: false,
             watch,
             device_epoch,
+            device_pending: device_epoch,
+            device_attempts: 0,
+            device_next_retry: Instant::now(),
             volume,
             muted: false,
             eq: [0.0; 10],
@@ -503,9 +523,18 @@ impl Player {
             return None;
         }
         let epoch = self.watch.epoch();
-        if epoch != self.device_epoch {
-            self.device_epoch = epoch;
-            self.follow_default_device(now);
+        if epoch != self.device_pending {
+            self.device_pending = epoch;
+            self.device_attempts = 0;
+        }
+        if self.device_pending != self.device_epoch && now >= self.device_next_retry {
+            if self.follow_default_device(now) || self.device_attempts >= DEVICE_MAX_ATTEMPTS {
+                self.device_epoch = self.device_pending;
+                self.device_attempts = 0;
+            } else {
+                self.device_attempts += 1;
+                self.device_next_retry = now + DEVICE_RETRY_AFTER;
+            }
         }
         self.apply_seek(now);
         self.sync_audio_clock(now);
@@ -713,36 +742,85 @@ impl Player {
     /// Move the sound to the system's new default output device without stopping the track.
     /// The device is rebuilt and the audio decoder restarts at the current position; the
     /// video, the clock, the volume, the mute and the equalizer all carry over.
-    fn follow_default_device(&mut self, now: Instant) {
-        if !self.options.audio || !self.info.has_audio || self.ended || self.failure.is_some() {
-            return;
+    ///
+    /// Returns whether the move settled. `false` means it could not land yet (the new device
+    /// could not be opened, or its decoder did not start) and the caller retries shortly.
+    fn follow_default_device(&mut self, now: Instant) -> bool {
+        if !self.options.audio || !self.info.has_audio || self.failure.is_some() {
+            return true;
         }
-        // Only a session that is already playing sound has an output to move. One that never
-        // opened (no device at all) is left for the next track to try.
-        if self.session.is_none() || self.audio.is_none() {
-            return;
+        // Between sessions (the track ended, or none ever started) there is no decoder to
+        // restart, but the output must still move: `begin` reuses the existing output when
+        // the track plays again, so leaving the stale device in place would strand the
+        // restart on it. Replace the output only; the next `begin` starts its decoder.
+        if self.ended || self.session.is_none() {
+            return self.refresh_output();
+        }
+        // No device ever opened (silent video): the next session tries again on its own.
+        if self.audio.is_none() {
+            return true;
         }
         let Some(output) = AudioOutput::open() else {
-            return;
+            return false;
         };
         // The default can move again while the device opens; if it came back to the same
-        // endpoint, there is nothing to change.
+        // endpoint, there is nothing to change — unless the decoder never restarted on it
+        // (a move whose decoder failed, retried here): the output is already right, so only
+        // the decoder is owed.
         if self
             .audio
             .as_ref()
             .is_some_and(|audio| audio.device_name() == output.device_name())
         {
-            return;
+            let decoder_missing =
+                self.session.as_ref().is_some_and(|session| session.audio.is_none());
+            if decoder_missing {
+                drop(output);
+                let position = self.clock.position(now).max(0);
+                return self.respawn_decoder(position);
+            }
+            return true;
         }
         let position = self.clock.position(now).max(0);
-        self.adopt_output(output, position);
+        self.adopt_output(output, position)
+    }
+
+    /// Replace a stale output with the current default device, without touching any session.
+    /// Used while no session is playing sound (the track ended): the next `begin` reuses
+    /// `self.audio`, so it must already be the device the system now defaults to.
+    fn refresh_output(&mut self) -> bool {
+        let Some(old_name) = self
+            .audio
+            .as_ref()
+            .map(|audio| audio.device_name().to_string())
+        else {
+            // Nothing stale to move; `begin` opens the current default itself.
+            return true;
+        };
+        let Some(output) = AudioOutput::open() else {
+            return false;
+        };
+        if output.device_name() == old_name {
+            return true;
+        }
+        if let Some(old) = self.audio.take() {
+            old.shared().set_running(false);
+            old.shared().reset();
+        }
+        output.shared().set_volume(self.volume);
+        output.shared().set_muted(self.muted);
+        output.shared().set_equalizer(self.eq);
+        self.audio = Some(output);
+        self.audio_unavailable = false;
+        true
     }
 
     /// Replace the output device and restart the audio decoder at `position_ms` on it. The
-    /// old device's stream and decoder go first, so only one of each is ever live.
-    fn adopt_output(&mut self, output: AudioOutput, position_ms: i64) {
+    /// old device's stream and decoder go first, so only one of each is ever live. Returns
+    /// whether a decoder is live on the new device afterwards.
+    fn adopt_output(&mut self, output: AudioOutput, position_ms: i64) -> bool {
         let Some(was_running) = self.session.as_ref().map(|session| session.audio_running) else {
-            return;
+            return false;
         };
         let tools = self.tools.clone();
         let source = self.source.clone();
@@ -784,6 +862,7 @@ impl Player {
         };
         self.audio = Some(output);
         self.audio_unavailable = false;
+        let mut started = false;
         if let Some(session) = self.session.as_mut() {
             session.audio = decoder.take();
             // The played-frame count restarts with the new decoder, so the clock is measured
@@ -791,8 +870,55 @@ impl Player {
             session.start_ms = position_ms;
             session.last_played = 0;
             session.audio_running = was_running && session.audio.is_some();
+            started = session.audio.is_some();
             shared.set_running(session.audio_running);
         }
+        started
+    }
+
+    /// Restart the audio decoder on the output already in place, at `position_ms`. A move to
+    /// this device already landed but its decoder failed to start; retrying the move must not
+    /// open the device again, so only the decoder is owed. Returns whether one is now live.
+    fn respawn_decoder(&mut self, position_ms: i64) -> bool {
+        let Some(output) = self.audio.as_ref() else {
+            return false;
+        };
+        if self
+            .session
+            .as_ref()
+            .is_none_or(|session| session.audio.is_some())
+        {
+            return true;
+        }
+        let shared = output.shared();
+        let generation = shared.reset();
+        let channels = output.channels();
+        let tools = self.tools.clone();
+        let source = self.source.clone();
+        let mut decoder = match spawn_audio(&tools, &source, position_ms, output.rate(), channels) {
+            Ok(mut stream) => match stream.stdout() {
+                Some(stdout) => {
+                    let feeder = std::sync::Arc::clone(&shared);
+                    std::thread::spawn(move || feed_audio(stdout, feeder, generation, channels));
+                    Some(stream)
+                }
+                None => None,
+            },
+            Err(error) => {
+                self.warning = Some(format!("audio decoder did not start: {error}"));
+                None
+            }
+        };
+        let mut started = false;
+        if let Some(session) = self.session.as_mut() {
+            session.audio = decoder.take();
+            session.start_ms = position_ms;
+            session.last_played = 0;
+            session.audio_running = self.user_playing && session.primed && session.audio.is_some();
+            started = session.audio.is_some();
+            shared.set_running(session.audio_running);
+        }
+        started
     }
 
     fn apply_seek(&mut self, now: Instant) {

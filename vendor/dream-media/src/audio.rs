@@ -238,15 +238,23 @@ impl DeviceWatch {
 }
 
 fn watch_default_device(epoch: Arc<AtomicU64>) {
-    let mut last = AudioOutput::default_device_name();
+    let mut last = watched_default_name();
     loop {
         std::thread::sleep(DEVICE_WATCH_INTERVAL);
-        let name = AudioOutput::default_device_name();
+        let name = watched_default_name();
         if name != last {
             last = name;
             epoch.fetch_add(1, Ordering::Relaxed);
         }
     }
+}
+
+/// The default device's name, for the watcher thread. Enumeration must never take the thread
+/// with it: a panic while the system is mid-switch (a device vanishing, say) would end
+/// watching for the life of the process, and no later switch would ever be noticed. A failed
+/// read counts as no device, which the next pass compares against like any other name.
+fn watched_default_name() -> Option<String> {
+    std::panic::catch_unwind(AudioOutput::default_device_name).unwrap_or(None)
 }
 
 /// Number of level meters: low, mid and high.

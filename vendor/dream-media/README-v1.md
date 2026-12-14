@@ -59,3 +59,11 @@ counter when it changes; `Player::poll` reads that counter (a single relaxed ato
 change, opens the new device, restarts the audio decoder at the current position on it and drops
 the old stream. The video, clock, volume, mute and equalizer carry over unchanged, and the
 device is never enumerated on the caller's thread.
+
+A move that cannot land yet — the new device will not open while the system is mid-switch, or
+its decoder will not start — stays pending and is retried for a few seconds instead of being
+forgotten. Forgetting it stranded the player: after a device disconnects and later reconnects
+under the same name, the player still held a stream to the vanished endpoint, the names matched,
+and nothing ever rebuilt it until the next track. The watcher thread likewise survives a failed
+enumeration instead of dying with it. While a track has ended there is no decoder to restart, so
+the output alone is replaced; the next play reuses it instead of the stale device.
