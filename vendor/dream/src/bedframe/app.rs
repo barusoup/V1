@@ -48,12 +48,17 @@
 //!   timer thread is shown by calling [`AppWaker::wake`] on a handle from
 //!   [`AppContext::waker`] once the data is stored. A burst of wakes builds
 //!   one frame, and a wake while the window is hidden waits until it shows.
-//! - **Paced animation.** An animation is paced in software to the
-//!   monitor's refresh rate, so the loop sleeps between frames instead of
-//!   blocking inside the driver (some drivers busy-wait in
-//!   `vkAcquireNextImageKHR`/`vkWaitForFences`, which burns a CPU core at
-//!   high refresh rates). [`PresentMode::Fifo`] (the default) adds vsync on
-//!   top, so no frame is ever rendered that the display will not show.
+//! - **Paced animation, capped.** Autonomous animation is paced in software
+//!   so the loop sleeps between frames instead of blocking inside the driver
+//!   (some drivers busy-wait in `vkAcquireNextImageKHR`/`vkWaitForFences`,
+//!   which burns a CPU core at high refresh rates), and capped at
+//!   [`AppOptions::animation_hz_cap`] (120 Hz by default). On a 360 Hz
+//!   display an uncapped fade presents six times the frames for no visible
+//!   difference, and a full-screen UI costs roughly six times the GPU per
+//!   presented frame. Input-driven frames are never paced, so a drag, a
+//!   scroll or a resize still follows the display. [`PresentMode::Fifo`] (the
+//!   default) adds vsync on top, so no frame is rendered that the display will
+//!   not show.
 //! - **Hidden windows cost nothing.** A minimised or occluded window builds
 //!   no frames. On the transition to hidden the runner releases the scene
 //!   resources, trims the renderer's memory and, with
@@ -88,6 +93,7 @@
 
 use super::Rect;
 use super::atlas::AtlasConfig;
+use super::draw::UiFrame;
 use super::font::Fonts;
 use super::render::UiBlend;
 use super::theme::Theme;
@@ -96,6 +102,7 @@ use crate::app::FramePacing;
 use crate::gfx::{GpuPreference, PresentMode, Renderer, SurfaceError};
 use crate::memory::{IdleTrim, trim_working_set};
 use crate::settings::Settings;
+use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -123,6 +130,20 @@ pub struct AppOptions {
     pub theme: ThemeMode,
     /// Swapchain present mode. Default [`PresentMode::Fifo`] (vsync).
     pub present_mode: PresentMode,
+    /// Highest rate autonomous animation is paced at, in Hz. Default
+    /// `Some(120.0)`.
+    ///
+    /// Frames caused by input (a drag, a scroll, a resize) are never paced:
+    /// they present as soon as they are built, at the display's rate. This cap
+    /// applies only to motion with no input behind it — fades, springs,
+    /// looping indicators, a progress bar — where a higher rate costs
+    /// proportionally more GPU for no visible difference: on a 360 Hz display
+    /// an uncapped fade presents six times the frames of a 60 Hz one for the
+    /// same picture. Use `None`
+    /// to pace animation at the display's refresh rate, or a lower value such
+    /// as `Some(60.0)` for apps whose only motion is slow (a progress bar, a
+    /// clock).
+    pub animation_hz_cap: Option<f32>,
     /// The colour space the UI blends in. Default [`UiBlend::default`].
     pub ui_blend: UiBlend,
     /// Return the process working set to the OS while the app is quiet and
@@ -148,6 +169,7 @@ impl Default for AppOptions {
             resizable: true,
             theme: ThemeMode::System,
             present_mode: PresentMode::Fifo,
+            animation_hz_cap: Some(120.0),
             ui_blend: UiBlend::default(),
             idle_trim: true,
             gpu_preference: GpuPreference::HighPerformance,
@@ -168,6 +190,13 @@ impl AppOptions {
     /// Set the logical inner size.
     pub fn size(mut self, width: f32, height: f32) -> Self {
         self.size = (width, height);
+        self
+    }
+
+    /// Set the autonomous-animation frame-rate cap in Hz (`None` follows the
+    /// display). See [`AppOptions::animation_hz_cap`].
+    pub fn animation_hz_cap(mut self, hz: Option<f32>) -> Self {
+        self.animation_hz_cap = hz;
         self
     }
 
@@ -239,10 +268,31 @@ pub trait UiApp {
     /// shows whatever the app made of the paths.
     fn files_dropped(&mut self, _paths: Vec<std::path::PathBuf>, _cx: &mut AppContext<'_>) {}
 
+    /// Observe window input before the UI processes it.
+    fn window_input(&mut self, _event: &WindowEvent, _window: &Window) {}
+
+    /// Observe raw device input, for example relative first-person mouse motion.
+    fn device_input(&mut self, _event: &winit::event::DeviceEvent) {}
+
     /// The window's close button was pressed. Return `false` to keep the app
     /// running. The default closes the window.
     fn close_requested(&mut self, _cx: &mut AppContext<'_>) -> bool {
         true
+    }
+
+    /// Draw a 3D scene under the UI, in the same submission. Called once per
+    /// presented frame, after [`Self::view`], with the UI frame `view` built:
+    /// pass it to [`crate::world::World::render`] (or
+    /// [`crate::gfx::Renderer::render_scene`]) as its UI, and return that
+    /// call's result. Return `None` (the default) to present the UI alone.
+    /// Ask for the next frame with [`AppContext::request_frame`] to keep a
+    /// scene animating.
+    fn draw_scene(
+        &mut self,
+        _ui: &UiFrame,
+        _cx: &mut AppContext<'_>,
+    ) -> Option<Result<(), SurfaceError>> {
+        None
     }
 }
 
@@ -253,6 +303,7 @@ pub struct AppContext<'a> {
     renderer: &'a mut Renderer,
     theme: &'a Theme,
     waker: &'a AppWaker,
+    held: &'a HashSet<KeyCode>,
     scale: f32,
     exit: bool,
     frame: bool,
@@ -296,6 +347,12 @@ impl AppContext<'_> {
     /// Change the window title.
     pub fn set_title(&self, title: &str) {
         self.window.set_title(title);
+    }
+
+    /// Whether a physical key is held down right now. Held state follows the
+    /// window's key events; it is not cleared when the window loses focus.
+    pub fn key_held(&self, code: KeyCode) -> bool {
+        self.held.contains(&code)
     }
 
     /// The renderer, for anything the runner does not wrap: textures,
@@ -449,6 +506,8 @@ struct Runner<A> {
     hidden: bool,
     /// A frame must be built at the next opportunity.
     dirty: bool,
+    /// Coalesced resize applied once before the next rendered frame.
+    pending_resize: Option<winit::dpi::PhysicalSize<u32>>,
     /// When the last presented or evaluated frame finished (for `UiInput::dt`).
     last_frame: Option<Instant>,
     /// The last frame's animations are still moving.
@@ -460,6 +519,8 @@ struct Runner<A> {
     /// When the UI's next timer (`Ui::next_wake_in`) is due.
     ui_wake: Option<Instant>,
     exit_requested: bool,
+    /// Physical keys currently held, for [`AppContext::key_held`].
+    held: HashSet<KeyCode>,
     memory: IdleTrim,
     /// Whether IME composition is currently enabled on the window.
     ime_allowed: bool,
@@ -484,6 +545,10 @@ impl<A: UiApp> Runner<A> {
         exit_at: Option<Instant>,
         proxy: EventLoopProxy<WakeEvent>,
     ) -> Self {
+        // The grid caps autonomous animation (see `AppOptions::animation_hz_cap`);
+        // input-driven frames bypass it entirely, so this never delays a click,
+        // drag or scroll.
+        let pacing = FramePacing::with_cap(options.animation_hz_cap);
         Self {
             options,
             app,
@@ -495,6 +560,7 @@ impl<A: UiApp> Runner<A> {
                 gate: WakeGate::default(),
             },
             pending: UiInput::default(),
+            pending_resize: None,
             keys: KeyFeed::default(),
             mouse: (-1.0, -1.0),
             left_down: false,
@@ -508,10 +574,11 @@ impl<A: UiApp> Runner<A> {
             dirty: true,
             last_frame: None,
             animating: false,
-            pacing: FramePacing::default(),
+            pacing,
             refresh_cache: None,
             ui_wake: None,
             exit_requested: false,
+            held: HashSet::new(),
             memory: IdleTrim::new(),
             ime_allowed: false,
             last_cursor: None,
@@ -531,12 +598,14 @@ impl<A: UiApp> Runner<A> {
     ) -> Option<R> {
         let scale = self.scale;
         let waker = &self.waker;
+        let held = &self.held;
         let live = self.live.as_mut()?;
         let mut cx = AppContext {
             window: &live.window,
             renderer: &mut live.renderer,
             theme: &live.theme,
             waker,
+            held,
             scale,
             exit: false,
             frame: false,
@@ -610,6 +679,9 @@ impl<A: UiApp> Runner<A> {
         let Some(live) = self.live.as_mut() else {
             return;
         };
+        if let Some(size) = self.pending_resize.take() {
+            live.renderer.resize(size);
+        }
         let screen = logical_size(live.renderer.display_size(), scale);
         live.ui.begin(input, screen);
         live.ui.set_theme(&live.theme);
@@ -619,39 +691,51 @@ impl<A: UiApp> Runner<A> {
         }
         self.with_app(|app, ui, cx| app.view(ui, cx));
 
-        let Some(live) = self.live.as_mut() else {
-            return;
+        // End the UI frame and release the borrow of `self.live` before the
+        // app's draw hook needs `&mut self`.
+        let (frame, wake) = {
+            let Some(live) = self.live.as_mut() else {
+                return;
+            };
+            let frame = live.ui.end();
+            live.ui.flush_clipboard();
+            let want_ime = live.ui.editing();
+            if self.ime_allowed != want_ime {
+                live.window.set_ime_allowed(want_ime);
+                self.ime_allowed = want_ime;
+            }
+            if let Some(rect) = live.ui.editing_rect() {
+                live.window.set_ime_cursor_area(
+                    LogicalPosition::new(f64::from(rect.x), f64::from(rect.y)),
+                    LogicalSize::new(f64::from(rect.w), f64::from(rect.h)),
+                );
+            }
+            let cursor = to_winit_cursor(live.ui.cursor());
+            if self.last_cursor != Some(cursor) {
+                live.window.set_cursor(cursor);
+                self.last_cursor = Some(cursor);
+            }
+            self.animating = live.ui.animating();
+            (frame, live.ui.next_wake_in())
         };
-        let frame = live.ui.end();
-        live.ui.flush_clipboard();
-        let want_ime = live.ui.editing();
-        if self.ime_allowed != want_ime {
-            live.window.set_ime_allowed(want_ime);
-            self.ime_allowed = want_ime;
-        }
-        if let Some(rect) = live.ui.editing_rect() {
-            live.window.set_ime_cursor_area(
-                LogicalPosition::new(f64::from(rect.x), f64::from(rect.y)),
-                LogicalSize::new(f64::from(rect.w), f64::from(rect.h)),
-            );
-        }
-        let cursor = to_winit_cursor(live.ui.cursor());
-        if self.last_cursor != Some(cursor) {
-            live.window.set_cursor(cursor);
-            self.last_cursor = Some(cursor);
-        }
-        self.animating = live.ui.animating();
-        let wake = live.ui.next_wake_in();
-        let frame_sig = if self.animating {
-            None
-        } else {
+        // An app with a 3D scene draws it with this UI frame in one submission;
+        // otherwise the UI alone is presented.
+        let scene = self
+            .with_app(|app, _ui, cx| app.draw_scene(&frame, cx))
+            .flatten();
+        let frame_sig = if scene.is_none() && !self.animating {
             frame.content_signature()
+        } else {
+            None
         };
-        if !self.animating
+        if scene.is_none()
+            && !self.animating
             && self.last_presented_sig.is_some()
             && frame_sig == self.last_presented_sig
         {
-            live.ui.recycle_frame(frame);
+            if let Some(live) = self.live.as_mut() {
+                live.ui.recycle_frame(frame);
+            }
             let done = Instant::now();
             self.last_frame = Some(done);
             self.ui_wake = wake.map(|after| done + after);
@@ -661,8 +745,16 @@ impl<A: UiApp> Runner<A> {
             }
             return;
         }
-        let presented = live.renderer.render_ui_only(Some(&frame));
-        live.ui.recycle_frame(frame);
+        let presented = match scene {
+            Some(result) => result,
+            None => match self.live.as_mut() {
+                Some(live) => live.renderer.render_ui_only(Some(&frame)),
+                None => return,
+            },
+        };
+        if let Some(live) = self.live.as_mut() {
+            live.ui.recycle_frame(frame);
+        }
         if let Err(err) = presented {
             self.last_presented_sig = None;
             match classify_frame_failure(err) {
@@ -674,7 +766,9 @@ impl<A: UiApp> Runner<A> {
                     self.timeout_until = Some(wake_at);
                     self.ui_wake = earliest(self.ui_wake, Some(wake_at));
                     if self.consecutive_timeouts == 3 {
-                        live.renderer.trim_memory();
+                        if let Some(live) = self.live.as_mut() {
+                            live.renderer.trim_memory();
+                        }
                         if self.options.idle_trim {
                             trim_working_set();
                         }
@@ -684,7 +778,9 @@ impl<A: UiApp> Runner<A> {
                 FrameFailure::Recreate => {
                     self.consecutive_timeouts = 0;
                     self.timeout_until = None;
-                    live.renderer.recreate_swapchain();
+                    if let Some(live) = self.live.as_mut() {
+                        live.renderer.recreate_swapchain();
+                    }
                     self.dirty = true;
                     return;
                 }
@@ -726,6 +822,13 @@ impl<A: UiApp> Runner<A> {
     /// physical control keys. A composition in flight owns the characters.
     fn keyboard(&mut self, event: &KeyEvent) {
         let pressed = event.state == ElementState::Pressed;
+        if let PhysicalKey::Code(code) = event.physical_key {
+            if pressed {
+                self.held.insert(code);
+            } else {
+                self.held.remove(&code);
+            }
+        }
         if self.preedit.is_none()
             && let Some(text) = event.logical_key.to_text()
         {
@@ -826,6 +929,15 @@ impl<A: UiApp> ApplicationHandler<WakeEvent> for Runner<A> {
         }
     }
 
+    fn device_event(
+        &mut self,
+        _event_loop: &ActiveEventLoop,
+        _device_id: winit::event::DeviceId,
+        event: winit::event::DeviceEvent,
+    ) {
+        self.app.device_input(&event);
+    }
+
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::RedrawRequested => {
@@ -841,6 +953,9 @@ impl<A: UiApp> ApplicationHandler<WakeEvent> for Runner<A> {
         if self.live.is_none() {
             return;
         }
+        if let Some(live) = &self.live {
+            self.app.window_input(&event, &live.window);
+        }
         // Any event but a redraw is user activity, which restarts the quiet
         // period before the next idle trim.
         self.memory.activity(Instant::now());
@@ -849,13 +964,14 @@ impl<A: UiApp> ApplicationHandler<WakeEvent> for Runner<A> {
         match event {
             WindowEvent::Resized(size) => {
                 // Minimising reports 0x0. Keep the last real size; the window
-                // comes back with a real one.
+                // comes back with a real one. Coalesce resizes until redraw
+                // so dragging a window edge does not stall on `quiesce_gpu`
+                // for every intermediate `WM_SIZE` event.
                 if size.width > 0 && size.height > 0 {
-                    if let Some(live) = self.live.as_mut() {
-                        live.renderer.resize(size);
+                    self.pending_resize = Some(size);
+                    if let Some(live) = self.live.as_ref() {
+                        live.window.request_redraw();
                     }
-                    self.refresh_cache = None;
-                    self.last_window_poll = None;
                     self.last_presented_sig = None;
                     self.dirty = true;
                 }
@@ -870,6 +986,7 @@ impl<A: UiApp> ApplicationHandler<WakeEvent> for Runner<A> {
                         && (size.width, size.height) != live.renderer.display_size()
                     {
                         live.renderer.resize(size);
+                        self.pending_resize = None;
                     }
                 }
                 self.refresh_cache = None;
@@ -877,10 +994,7 @@ impl<A: UiApp> ApplicationHandler<WakeEvent> for Runner<A> {
                 self.last_presented_sig = None;
                 self.dirty = true;
             }
-            WindowEvent::Moved(_) => {
-                self.refresh_cache = None;
-                self.last_window_poll = None;
-            }
+            WindowEvent::Moved(_) => {}
             WindowEvent::ThemeChanged(theme) => {
                 self.system_dark = theme == WinitTheme::Dark;
                 if matches!(self.options.theme, ThemeMode::System) {
@@ -1290,6 +1404,11 @@ mod tests {
     fn app_runner_defaults_match_the_spec() {
         let options = AppOptions::default();
         assert_eq!(options.size, (960.0, 640.0));
+        assert_eq!(
+            options.animation_hz_cap,
+            Some(120.0),
+            "autonomous animation is capped unless the app asks otherwise"
+        );
         assert_eq!(options.min_size, None);
         assert!(options.resizable);
         assert!(matches!(options.theme, ThemeMode::System));
@@ -1299,6 +1418,30 @@ mod tests {
         let named = AppOptions::new("Notes").size(800.0, 500.0);
         assert_eq!(named.title, "Notes");
         assert_eq!(named.size, (800.0, 500.0));
+        assert_eq!(named.animation_hz_cap, Some(120.0));
+        assert_eq!(named.clone().animation_hz_cap(None).animation_hz_cap, None);
+        assert_eq!(
+            named.animation_hz_cap(Some(60.0)).animation_hz_cap,
+            Some(60.0)
+        );
+    }
+
+    #[test]
+    fn app_runner_animation_cap_sets_the_pacing_target() {
+        // A 360 Hz display with the default cap paces animation at 120 Hz;
+        // with no cap it follows the display.
+        let mut pacing = FramePacing::default();
+        pacing.cap_hz = AppOptions::default().animation_hz_cap;
+        pacing.set_display_hz(Some(360.0));
+        assert_eq!(pacing.target_hz(), Some(120.0));
+        assert_eq!(pacing.period(), Some(Duration::from_secs_f32(1.0 / 120.0)));
+        pacing.cap_hz = AppOptions::new("anim")
+            .animation_hz_cap(None)
+            .animation_hz_cap;
+        assert_eq!(pacing.target_hz(), Some(360.0));
+        // Never faster than the display, even with an above-refresh cap.
+        pacing.cap_hz = Some(1000.0);
+        assert_eq!(pacing.target_hz(), Some(360.0));
     }
 
     #[test]

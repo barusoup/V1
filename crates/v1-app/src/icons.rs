@@ -51,12 +51,14 @@ pub enum Icon {
     Image,
     Folder,
     Reset,
+    Repeat,
+    Repeat1,
 }
 
 impl Icon {
     /// Every icon, for the tests that check each one parses and rasterizes.
     #[cfg(test)]
-    pub const ALL: [Icon; 34] = [
+    pub const ALL: [Icon; 36] = [
         Icon::House,
         Icon::Book,
         Icon::Disc,
@@ -91,6 +93,8 @@ impl Icon {
         Icon::Image,
         Icon::Folder,
         Icon::Reset,
+        Icon::Repeat,
+        Icon::Repeat1,
     ];
 
     fn svg(self) -> &'static str {
@@ -137,6 +141,8 @@ impl Icon {
             Icon::Image => include_str!("../assets/icons/image.svg"),
             Icon::Folder => include_str!("../assets/icons/folder.svg"),
             Icon::Reset => include_str!("../assets/icons/rotate-ccw.svg"),
+            Icon::Repeat => include_str!("../assets/icons/repeat.svg"),
+            Icon::Repeat1 => include_str!("../assets/icons/repeat-1.svg"),
         }
     }
 

@@ -118,6 +118,8 @@ mod tests {
                 time_ms: 1000,
                 text: "hi".into(),
             }]),
+            #[cfg(feature = "goose-lyrics")]
+            goose: None,
         }
     }
 

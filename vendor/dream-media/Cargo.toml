@@ -16,6 +16,10 @@ default = ["gpu"]
 # The Dream GPU bridge: VideoSurface, VideoPlayer and Image::upload. Without
 # it the crate has no dependency on Dream and runs headless.
 gpu = ["dep:dream"]
+# C sidecar (../../native/csidecar/v1proc.c) behind process::run: bounded
+# capture via CreateProcessW instead of std::process. Opt-in; requires MSVC
+# cl.exe (see build.rs). Stream stays on the Rust path either way.
+v1proc = []
 
 [dependencies]
 cpal = "0.16"

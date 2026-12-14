@@ -46,6 +46,15 @@ const MAX_FLING: f32 = 12_000.0;
 /// Below this many pixels a glide is considered arrived.
 const SETTLE_EPSILON: f32 = 0.25;
 
+/// How long a precision device must stay silent before its gesture counts
+/// as released and momentum takes over, in seconds. A redraw for some other
+/// reason (the pointer moved, a timer fired) between two deltas of a live
+/// gesture is not a release: without this pause each such frame launched a
+/// fling mid-gesture, so a swipe travelled about 40% further than the
+/// fingers and lurched at every pointer move. Precision devices report at
+/// 60 Hz or faster, so a real release shows within one 60 Hz frame.
+const FLING_GAP: f32 = 0.015;
+
 /// How a programmatic scroll travels to its destination — the DOM's
 /// `ScrollBehavior`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -332,8 +341,13 @@ pub(crate) struct ScrollState {
     pub goal: Option<ScrollGoal>,
     /// Viewport height as of the last advance.
     pub viewport: f32,
-    /// Last frame a wheel tick landed here (momentum hand-off).
+    /// Last frame a wheel tick landed here.
     pub wheel_frame: u64,
+    /// Seconds since the last wheel delta landed here.
+    pub since_wheel: f32,
+    /// A precision gesture moved the view and may coast once the device
+    /// has been silent for [`FLING_GAP`].
+    pub fling_armed: bool,
     /// Retirement stamp.
     pub last_frame: u64,
 }
@@ -348,6 +362,8 @@ impl ScrollState {
             goal: None,
             viewport: 0.0,
             wheel_frame: 0,
+            since_wheel: f32::INFINITY,
+            fling_armed: false,
             last_frame: 0,
         }
     }
@@ -355,7 +371,9 @@ impl ScrollState {
     /// True while the view is still travelling — the host must keep
     /// building frames until this is false.
     pub(crate) fn moving(&self) -> bool {
-        !matches!(self.motion, ScrollMotion::Idle) || (self.target - self.offset).abs() > 0.01
+        !matches!(self.motion, ScrollMotion::Idle)
+            || (self.target - self.offset).abs() > 0.01
+            || self.fling_armed
     }
 }
 
@@ -551,6 +569,7 @@ impl Ui {
                 // Line-based notches glide to a destination; a running
                 // programmatic scroll yields to the wheel from where it is.
                 if smooth_px != 0.0 {
+                    state.fling_armed = false;
                     if matches!(state.motion, ScrollMotion::Tween { .. }) {
                         state.target = state.offset;
                     }
@@ -577,9 +596,20 @@ impl Ui {
                     state.motion = ScrollMotion::Idle;
                     // Only a gesture that actually moved the view has a
                     // speed worth carrying (a push into the end does not).
-                    if dt > 1e-4 && raw == clamped {
-                        let instant = (precise_px / dt).clamp(-MAX_FLING, MAX_FLING);
+                    // The speed is over the time since the previous delta,
+                    // not since the previous redraw: redraws for other
+                    // reasons in between would otherwise inflate it.
+                    let span = if state.since_wheel < 0.1 {
+                        state.since_wheel + dt
+                    } else {
+                        dt
+                    };
+                    if span > 1e-4 && raw == clamped {
+                        let instant = (precise_px / span).clamp(-MAX_FLING, MAX_FLING);
                         state.velocity = state.velocity * 0.35 + instant * 0.65;
+                        state.fling_armed = true;
+                    } else {
+                        state.fling_armed = false;
                     }
                 }
             }
@@ -588,13 +618,19 @@ impl Ui {
         // into a decaying glide. Devices that ship their own momentum keep
         // sending deltas, so their final delta is tiny and this adds
         // nothing.
-        if !wheel_this_frame
-            && state.wheel_frame + 1 == self.frame
-            && config.momentum_decay > 0.0
-            && state.velocity.abs() >= config.stop_threshold
-            && matches!(state.motion, ScrollMotion::Idle)
-        {
-            state.motion = ScrollMotion::Fling;
+        if wheel_this_frame {
+            state.since_wheel = 0.0;
+        } else {
+            state.since_wheel += dt;
+            if state.fling_armed && state.since_wheel >= FLING_GAP {
+                state.fling_armed = false;
+                if config.momentum_decay > 0.0
+                    && state.velocity.abs() >= config.stop_threshold
+                    && matches!(state.motion, ScrollMotion::Idle)
+                {
+                    state.motion = ScrollMotion::Fling;
+                }
+            }
         }
 
         // --- Keyboard --------------------------------------------------------
@@ -823,7 +859,13 @@ impl Ui {
         if matches!(state.motion, ScrollMotion::Idle) {
             state.target = state.offset;
         }
-        let offset = state.offset;
+        // The motion keeps its fractional position, but content moves in
+        // whole device pixels. A fractional offset puts every row a fraction
+        // off the grid: each label then rounds on its own (a title and the
+        // line under it drift a pixel apart mid-scroll), and content the
+        // view layer copies from last frame lands off the grid until the
+        // view stops, then visibly jumps back onto it.
+        let offset = crate::ui::layout::snap_edge(state.offset, self.scale);
         self.scrolls.insert(id, state);
 
         let parent = (leftover != 0.0 && config.chain)
@@ -906,7 +948,17 @@ impl Ui {
     /// `element.scrollBy(delta)`; positive travels toward the end.
     pub fn scroll_by(&mut self, label: &str, delta: f32, behavior: ScrollBehavior) {
         let id = self.id(label);
-        let current = self.scrolls.get(&id).map_or(0.0, |state| state.offset);
+        // Relative to where a running glide is heading, not where it is now:
+        // two quick `scroll_by` calls add up instead of the second pulling
+        // the view back toward a point the first had already passed.
+        let current = self
+            .scrolls
+            .get(&id)
+            .map_or(0.0, |state| match state.motion {
+                ScrollMotion::Smooth => state.target,
+                ScrollMotion::Tween { to, .. } => to,
+                _ => state.offset,
+            });
         self.scroll_goal(label, current + delta, 0.0, ScrollAlign::Start, behavior);
     }
 
@@ -943,9 +995,15 @@ impl Ui {
     /// `(offset, content_height)` of the view labelled `label` after its
     /// last build. The rect's own height is the viewport — the caller
     /// already has it when it laid the view out.
+    ///
+    /// The offset is the one content is drawn at: whole device pixels (see
+    /// [`Self::scroll_begin`]), so anything positioned from it (a sticky
+    /// header riding the list) moves in step with the content.
     pub fn scroll_state(&self, label: &str) -> (f32, f32) {
         let id = self.id(label);
-        let offset = self.scrolls.get(&id).map_or(0.0, |state| state.offset);
+        let offset = self.scrolls.get(&id).map_or(0.0, |state| {
+            crate::ui::layout::snap_edge(state.offset, self.scale)
+        });
         let content = self.scroll_contents.get(&id).copied().unwrap_or(0.0);
         (offset, content)
     }
@@ -961,7 +1019,7 @@ impl Ui {
             .unwrap_or_else(ScrollState::new);
         let content = self.scroll_contents.get(&id).copied().unwrap_or(0.0);
         ScrollMetrics {
-            offset: state.offset,
+            offset: crate::ui::layout::snap_edge(state.offset, self.scale),
             viewport: state.viewport,
             content,
             max_offset: (content - state.viewport).max(0.0),

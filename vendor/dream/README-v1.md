@@ -1,6 +1,7 @@
 # Why this copy exists
 
-This is [`barusoup/dream`](https://github.com/barusoup/dream) at `main` (`49be59b`, 2026-12-06),
+This is [`barusoup/dream`](https://github.com/barusoup/dream) at `main` (`c69f873`, 2026-12-13;
+merged onto the previous base `799f744`),
 vendored so V1 builds against a known engine and keeps a few app-specific changes that upstream
 does not carry.
 

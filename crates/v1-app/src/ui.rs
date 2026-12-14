@@ -349,6 +349,29 @@ const COVER_RETRY: Duration = Duration::from_secs(20);
 /// How often the lists on screen are scanned for songs with no length, when no news has come.
 const LENGTHS_EVERY: Duration = Duration::from_millis(250);
 
+/// What happens when a song ends.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Repeat {
+    /// Move on through the queue and stop at its end.
+    #[default]
+    Off,
+    /// Move on through the queue, and start this run of songs again when it runs out.
+    Queue,
+    /// Play the current song again.
+    One,
+}
+
+impl Repeat {
+    /// The loop button's next state.
+    fn next(self) -> Repeat {
+        match self {
+            Repeat::Off => Repeat::Queue,
+            Repeat::Queue => Repeat::One,
+            Repeat::One => Repeat::Off,
+        }
+    }
+}
+
 /// What the screen wants done, applied after the frame has been built.
 enum Action {
     Search,
@@ -361,6 +384,8 @@ enum Action {
     Tab(Tab),
     ToggleSidebar,
     ToggleLyrics,
+    /// Step the loop button: off, the queue, this song, off.
+    CycleRepeat,
     Mute,
     Window(WindowRequest),
     /// Open an artist's or album's page.
@@ -465,6 +490,14 @@ pub struct State {
     pub booted: bool,
     /// 0..=1 of the current track, bound to the seek bar.
     pub seek: f32,
+    /// Where the seek bar is held while it is dragged during playback. The song plays on from
+    /// where it was; the seek lands only when the bar is let go.
+    scrub: Option<f32>,
+    /// What happens when a song ends. Set from the loop button in the bar.
+    repeat: Repeat,
+    /// The songs started since the user last picked something to play, in order and once each:
+    /// what the queue loop starts again from when the queue runs out.
+    cycle: Vec<yt_client::SongHit>,
     pub volume: f32,
     /// The preferences behind the volume, and whatever else outlives a run.
     prefs: Prefs,
@@ -1029,6 +1062,9 @@ impl State {
             bar_grab: false,
             volume_open: false,
             lyrics_open: false,
+            scrub: None,
+            repeat: Repeat::Off,
+            cycle: Vec::new(),
             theater: false,
             lyrics_follow: LyricsFollow::default(),
             pages: Pages::default(),
@@ -1550,10 +1586,27 @@ impl State {
         // While a load is pending, the ended track stays put: the load replaces it and files it
         // in the history. Otherwise the ended song is filed now and the queue moves on.
         if finished && !self.playlist.is_loading() {
-            self.now = None;
-            match self.playlist.finished() {
-                Some(hit) => self.send_play(hit),
-                None => self.status.clear(),
+            if self.repeat == Repeat::One {
+                // Repeat this song: an ended player starts again from the top on play.
+                if let Some(track) = self.now.as_mut() {
+                    track.player.play(now);
+                    track.position = 0.0;
+                }
+            } else {
+                self.now = None;
+                let next = match self.playlist.finished() {
+                    Some(hit) => Some(hit),
+                    // Loop the queue: start the songs of this run again from the first.
+                    None if self.repeat == Repeat::Queue && !self.cycle.is_empty() => {
+                        let cycle = self.cycle.clone();
+                        self.playlist.play_from(&cycle, 0)
+                    }
+                    None => None,
+                };
+                match next {
+                    Some(hit) => self.send_play(hit),
+                    None => self.status.clear(),
+                }
             }
         }
     }
@@ -2093,6 +2146,7 @@ impl State {
             if self.clicked_current(&hit.video_id) {
                 return;
             }
+            self.cycle.clear();
             let hit = self.playlist.play_one(hit);
             self.send_play(hit);
         }
@@ -2106,6 +2160,7 @@ impl State {
         if self.clicked_current(&hit.video_id) {
             return;
         }
+        self.cycle.clear();
         let hit = self.playlist.play_one(hit);
         self.send_play(hit);
     }
@@ -2238,6 +2293,10 @@ impl State {
                 let Some(hit) = self.playlist.started(&ready.video_id) else {
                     return;
                 };
+                self.scrub = None;
+                if !self.cycle.iter().any(|song| song.video_id == hit.video_id) {
+                    self.cycle.push(hit.clone());
+                }
                 // `/player` usually gives the length; when it does not, the list's or a fetched one
                 // stands in until the decoder reads it from the stream.
                 let known = self.known_length(&hit);
@@ -2569,6 +2628,7 @@ impl State {
                         return;
                     }
                 }
+                self.cycle.clear();
                 if let Some(hit) = self.playlist.play_from(&tracks, index) {
                     self.send_play(hit);
                 }
@@ -2613,6 +2673,7 @@ impl State {
                         return;
                     }
                 }
+                self.cycle.clear();
                 if let Some(hit) = self.playlist.play_from(&hits, index) {
                     self.send_play(hit);
                 }
@@ -2854,6 +2915,7 @@ impl State {
             }
             Action::ToggleSidebar => self.sidebar_open = !self.sidebar_open,
             Action::ToggleLyrics => self.set_lyrics_open(!self.lyrics_open),
+            Action::CycleRepeat => self.repeat = self.repeat.next(),
             Action::Mute => {
                 if self.volume > 0.0 {
                     self.volume_before_mute = Some(self.volume);
@@ -2940,6 +3002,15 @@ mod tests {
         background_theme_target_is_current, bars_shown, BackgroundPrepTarget, BADGE_QUIET_HOLD,
         BAR_LINGER, SEARCH_CLOSE_RATE, SEARCH_OPEN_RATE,
     };
+
+    #[test]
+    fn repeat_button_cycles_off_queue_one() {
+        use super::Repeat;
+        assert_eq!(Repeat::default(), Repeat::Off);
+        assert_eq!(Repeat::Off.next(), Repeat::Queue);
+        assert_eq!(Repeat::Queue.next(), Repeat::One);
+        assert_eq!(Repeat::One.next(), Repeat::Off);
+    }
     use crate::anim::{rate, Anims};
     use std::time::{Duration, Instant};
 
@@ -3209,7 +3280,7 @@ fn bars_shown(now: Instant, last: Option<Instant>, hot: bool, scrolling: bool) -
 /// Build one frame. The caller owns the renderer; this only produces geometry.
 ///
 /// `width` and `height` are in logical units; `scale` is device pixels per logical unit (the
-/// display's scale times the window zoom), used to pick icon sizes and snap to the pixel grid.
+/// display's scale), used to pick icon sizes and snap to the pixel grid.
 pub fn build(
     ui: &mut Ui,
     state: &mut State,
@@ -3240,7 +3311,7 @@ pub fn build(
     if std::mem::take(&mut state.toggle_request) {
         actions.push(Action::Toggle);
     }
-    state.seek = state.position_fraction();
+    state.seek = state.scrub.unwrap_or_else(|| state.position_fraction());
     let track = state.track_view();
 
     // The bar crossfades whenever the track changes.
@@ -6866,6 +6937,8 @@ fn draw_bar(
     let seek_x = mid_x - seek_w * 0.5;
     let seek_y = bar.y + 60.0;
     let (position, duration) = track.map_or((0.0, 0.0), |track| (track.position, track.duration));
+    // While the bar is held, the left time follows the bar rather than the song.
+    let position = state.scrub.map_or(position, |at| at * duration);
     let times = if has { theme::muted() } else { theme::faint() };
     cx.text(
         Rect::new(seek_x, seek_y - 10.0, 40.0, 20.0),
@@ -6887,15 +6960,30 @@ fn draw_bar(
     );
     let mut seek = state.seek;
     let seekable = has && duration > 0.0;
-    if cx.slider(
+    let moved = cx.slider(
         SliderId::Seek,
         Rect::new(seek_x + 52.0, seek_y - 8.0, seek_w - 104.0, 16.0),
         &mut seek,
         seekable,
         1.0,
-    ) {
+    );
+    let held = cx.drag == Some(SliderId::Seek);
+    if moved {
         state.seek = seek;
-        actions.push(Action::Seek(seek));
+        if paused && state.scrub.is_none() {
+            // Paused: nothing is audible, so the song follows the bar at once.
+            actions.push(Action::Seek(seek));
+        } else {
+            // Playing: the song carries on undisturbed until the bar is let go.
+            state.scrub = Some(seek);
+        }
+    }
+    if !held {
+        if let Some(at) = state.scrub.take() {
+            if seekable {
+                actions.push(Action::Seek(at));
+            }
+        }
     }
 
     // ---- Volume: just the icon until the pointer comes near, then the slider unfolds beside it.
@@ -6974,11 +7062,11 @@ fn draw_bar(
         actions.push(Action::ToggleLyrics);
     }
 
-    // ---- Save: the current song, just left of the lyrics button. It fades with that button under the
+    // ---- Save: the current song, just left of the loop button. It fades with that button under the
     // volume slider, and cannot be pressed while the slider is showing.
     if let Some(hit) = track.and_then(|track| track.hit.as_ref()) {
         let saved = cx.saved.songs.contains(&hit.video_id);
-        let at = (mic_c.0 - 44.0, icon_c.1);
+        let at = (mic_c.0 - 88.0, icon_c.1);
         if save_button(
             cx,
             hash(&hit.video_id) ^ SALT_BAR,
@@ -6991,6 +7079,34 @@ fn draw_bar(
         ) {
             actions.push(Action::SaveSong(hit.clone()));
         }
+    }
+
+    // ---- Loop: between the save and lyrics buttons, with the same fade under the volume slider.
+    // Off, then the queue, then this song. Greyed out and inert while no song is playing, like the
+    // lyrics button.
+    let loop_c = (mic_c.0 - 44.0, icon_c.1);
+    let loop_hit = Rect::new(loop_c.0 - 20.0, loop_c.1 - 20.0, 40.0, 40.0);
+    let loop_enabled = has;
+    let loop_active = loop_enabled && alpha <= 0.002;
+    let loop_hover = loop_active && cx.over_clickable(loop_hit);
+    let loop_hv = cx.anims.toggle("loop_hv", 0, loop_hover, rate::SNAP);
+    let looping = state.repeat != Repeat::Off;
+    let loop_lit = cx.anims.toggle("loop_lit", 0, looping, rate::QUICK);
+    let loop_colour = if loop_enabled {
+        mix(theme::muted(), theme::fg(), loop_hv.max(loop_lit))
+    } else {
+        theme::faint()
+    };
+    if alpha <= 0.002 {
+        let glyph = if state.repeat == Repeat::One {
+            Icon::Repeat1
+        } else {
+            Icon::Repeat
+        };
+        cx.icon(glyph, loop_c, 22.0, loop_colour);
+    }
+    if loop_active && cx.clicked(loop_hit) {
+        actions.push(Action::CycleRepeat);
     }
 
     // Bare glyph: no wash and no size change; hovering only warms its colour.

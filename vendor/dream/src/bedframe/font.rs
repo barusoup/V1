@@ -230,9 +230,11 @@ impl Font {
         }
     }
 
-    /// Horizontal advance for one character, rounded to whole pixels. Glyph
-    /// bitmaps are rasterized at a zero sub-pixel offset, so the pen must stay
-    /// on integer pixels or neighbouring letters drift apart and collide.
+    /// Horizontal advance for one character, in (fractional) pixels. Layout
+    /// keeps the pen fractional and draws each glyph from the nearest of
+    /// [`SUBPIXEL_BINS`] pre-shifted rasters, so spacing follows the font's
+    /// own metrics instead of accumulating whole-pixel rounding. Native
+    /// (CoreText) faces still round: their rasters have no sub-pixel bins.
     pub fn advance(&self, ch: char, px: f32) -> f32 {
         match &self.face {
             Face::Portable(font) => font.advance(ch, px),
@@ -245,8 +247,8 @@ impl Font {
         }
     }
 
-    /// Kerning adjustment between two adjacent characters (usually <= 0),
-    /// rounded to whole pixels for the same reason as [`Self::advance`].
+    /// Kerning adjustment between two adjacent characters (usually <= 0), in
+    /// the same units as [`Self::advance`].
     pub fn kern(&self, left: char, right: char, px: f32) -> f32 {
         match &self.face {
             Face::Portable(font) => font.kern(left, right, px),
@@ -277,11 +279,36 @@ impl Font {
         }
     }
 
+    /// Colour raster of a colour glyph (COLR v0) as straight-alpha RGBA8 sRGB
+    /// on the portable path; `None` for every other glyph and on macOS, where
+    /// colour comes from the native raster instead.
+    pub(crate) fn rasterize_color(&self, ch: char, px: f32) -> Option<(fontdue::Metrics, Vec<u8>)> {
+        match &self.face {
+            Face::Portable(font) => font.rasterize_color(ch, px),
+            #[cfg(target_os = "macos")]
+            Face::Native(_) => None,
+        }
+    }
+
     /// Rasterize one character into 8-bit coverage, top-left origin. Whitespace
     /// returns an empty bitmap with its advance.
     pub fn rasterize(&self, ch: char, px: f32) -> (fontdue::Metrics, Vec<u8>) {
+        self.rasterize_shifted(ch, px, 0.0)
+    }
+
+    /// [`Self::rasterize`] with the outline moved right by `shift_x` pixels
+    /// (`0.0..1.0`): the sub-pixel bin a laid-out glyph lands in. Native
+    /// faces ignore the shift and keep whole-pixel advances.
+    pub fn rasterize_shifted(
+        &self,
+        ch: char,
+        px: f32,
+        shift_x: f32,
+    ) -> (fontdue::Metrics, Vec<u8>) {
+        #[cfg(not(target_os = "macos"))]
+        let _ = &shift_x;
         match &self.face {
-            Face::Portable(font) => font.rasterize(ch, px),
+            Face::Portable(font) => font.rasterize_shifted(ch, px, shift_x),
             #[cfg(target_os = "macos")]
             Face::Native(face) => {
                 let Some(gid) = face.glyph_id(ch) else {
@@ -329,6 +356,49 @@ pub struct Fonts {
     /// Lazily resolved role faces (CoreText system faces).
     #[cfg(target_os = "macos")]
     role_faces: [std::sync::OnceLock<Option<std::sync::Arc<native::NativeFace>>>; 4],
+    /// The system colour-emoji face, read on the first emoji cluster when no
+    /// emoji role is registered (portable path; see [`SYSTEM_EMOJI_ID`]).
+    #[cfg(not(target_os = "macos"))]
+    system_emoji: std::sync::OnceLock<Option<Font>>,
+}
+
+/// The [`FontId`] that stands for the lazily loaded system emoji face. It is
+/// not an index into the registry: [`Fonts::get`] and [`Fonts::get_opt`]
+/// resolve it to the system face, which exists only once an emoji cluster
+/// has asked for it.
+#[cfg(not(target_os = "macos"))]
+pub(crate) const SYSTEM_EMOJI_ID: FontId = FontId(u32::MAX);
+
+/// The system colour-emoji font path: `seguiemj.ttf` under `%SystemRoot%\Fonts`
+/// on Windows, `None` elsewhere.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn system_emoji_path() -> Option<std::path::PathBuf> {
+    #[cfg(windows)]
+    {
+        let root = std::env::var_os("SystemRoot")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+        Some(root.join("Fonts").join("seguiemj.ttf"))
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Reads the system emoji face. A missing file is not an error: the emoji
+/// role simply stays unresolved and its clusters hide, as before.
+#[cfg(not(target_os = "macos"))]
+fn load_system_emoji() -> Option<Font> {
+    let path = system_emoji_path()?;
+    let bytes = std::fs::read(&path).ok()?;
+    match Font::from_vec("seguiemj.ttf".to_string(), bytes) {
+        Ok(font) => Some(font),
+        Err(err) => {
+            eprintln!("[ui] system emoji font {}: {err}", path.display());
+            None
+        }
+    }
 }
 
 impl Fonts {
@@ -411,11 +481,25 @@ impl Fonts {
         self.script_overrides[roles::role_index(role)] = Some(font);
     }
 
-    /// The face a role resolves to off macOS — host-registered overrides
-    /// only (there is no automatic fallback).
+    /// The face a role resolves to off macOS: a host-registered override, or
+    /// for [`ScriptRole::Emoji`] the system emoji face (Windows
+    /// `seguiemj.ttf`), read from disk on this first call and never before.
+    /// Other roles have no automatic fallback.
     #[cfg(not(target_os = "macos"))]
     pub fn role_face(&self, role: ScriptRole) -> Option<FontId> {
-        self.script_overrides[roles::role_index(role)]
+        if let Some(id) = self.script_overrides[roles::role_index(role)] {
+            return Some(id);
+        }
+        if role == ScriptRole::Emoji && self.system_emoji().is_some() {
+            return Some(SYSTEM_EMOJI_ID);
+        }
+        None
+    }
+
+    /// The system emoji face, loaded on first use (`None` when absent).
+    #[cfg(not(target_os = "macos"))]
+    fn system_emoji(&self) -> Option<&Font> {
+        self.system_emoji.get_or_init(load_system_emoji).as_ref()
     }
 
     /// The face a role resolves to, or `None` when only the primary font
@@ -492,11 +576,21 @@ impl Fonts {
     }
 
     pub fn get(&self, id: FontId) -> &Font {
+        #[cfg(not(target_os = "macos"))]
+        if id == SYSTEM_EMOJI_ID {
+            return self
+                .system_emoji()
+                .expect("SYSTEM_EMOJI_ID is only handed out once the system emoji face loaded");
+        }
         &self.fonts[id.0 as usize]
     }
 
     /// Fallible lookup — an invalid handle reports `None` instead of panicking.
     pub fn get_opt(&self, id: FontId) -> Option<&Font> {
+        #[cfg(not(target_os = "macos"))]
+        if id == SYSTEM_EMOJI_ID {
+            return self.system_emoji();
+        }
         self.fonts.get(id.0 as usize)
     }
 
@@ -530,6 +624,35 @@ struct GlyphKey {
     ch: char,
     /// Size quantized to 1/8 px: collapses float keys without visible aliasing.
     px_eighth: u32,
+    /// Horizontal sub-pixel bin, `0..SUBPIXEL_BINS`.
+    sub: u8,
+}
+
+/// Horizontal sub-pixel positions a glyph is rasterized at. Four bins put
+/// every glyph within 1/8 px of its true position, the threshold below which
+/// spacing errors stop being visible, for at most four rasters per glyph.
+pub const SUBPIXEL_BINS: u8 = 4;
+
+/// Split a fractional pen position into the whole pixel it starts in and its
+/// sub-pixel bin; a position that rounds up to the next bin boundary moves to
+/// the next whole pixel at bin 0.
+#[inline]
+pub fn subpixel_split(x: f32) -> (f32, u8) {
+    let whole = x.floor();
+    let bin = ((x - whole) * SUBPIXEL_BINS as f32).round() as u8;
+    if bin >= SUBPIXEL_BINS {
+        (whole + 1.0, 0)
+    } else {
+        (whole, bin)
+    }
+}
+
+/// Hot ASCII table size: one slot per (character, sub-pixel bin).
+const ASCII_SLOTS: usize = 128 * SUBPIXEL_BINS as usize;
+
+#[inline]
+fn ascii_slot(ch: char, sub: u8) -> usize {
+    (ch as usize) * SUBPIXEL_BINS as usize + sub as usize
 }
 
 /// Rasterized glyph cache bound to one [`Atlas`].
@@ -539,7 +662,7 @@ pub struct GlyphCache {
     glyphs: FxHashMap<GlyphKey, (Glyph, u64)>,
     /// Hot direct-indexed ASCII table for the most recent `(FontId, px_eighth)`.
     ascii_key: Option<(FontId, u32)>,
-    ascii_slots: [Option<Glyph>; 128],
+    ascii_slots: [Option<Glyph>; ASCII_SLOTS],
     /// Native glyphs keyed (face identity, glyph id, canonical px).
     #[cfg(target_os = "macos")]
     native_glyphs: FxHashMap<(u64, u16, u32), (Glyph, u64)>,
@@ -563,7 +686,7 @@ impl GlyphCache {
             atlas,
             glyphs: FxHashMap::default(),
             ascii_key: None,
-            ascii_slots: [None; 128],
+            ascii_slots: [None; ASCII_SLOTS],
             #[cfg(target_os = "macos")]
             native_glyphs: FxHashMap::default(),
             tick: 0,
@@ -597,7 +720,6 @@ impl GlyphCache {
     }
 
     /// Colour insert with the same overflow contract as coverage.
-    #[cfg(target_os = "macos")]
     fn insert_color_srgb(
         &mut self,
         rgba: &[u8],
@@ -629,7 +751,7 @@ impl GlyphCache {
         self.atlas.reset();
         self.glyphs.clear();
         self.ascii_key = None;
-        self.ascii_slots = [None; 128];
+        self.ascii_slots = [None; ASCII_SLOTS];
         #[cfg(target_os = "macos")]
         self.native_glyphs.clear();
         self.last_epoch = self.atlas.epoch();
@@ -652,7 +774,7 @@ impl GlyphCache {
             self.last_epoch = epoch;
             self.glyphs.clear();
             self.ascii_key = None;
-            self.ascii_slots = [None; 128];
+            self.ascii_slots = [None; ASCII_SLOTS];
             #[cfg(target_os = "macos")]
             self.native_glyphs.clear();
             return true;
@@ -677,6 +799,14 @@ impl GlyphCache {
     /// Oversized, invalid or unaffordable glyphs yield an invisible
     /// placeholder rather than a panic — and are not cached.
     pub fn glyph(&mut self, fonts: &Fonts, font: FontId, ch: char, px: f32) -> Glyph {
+        self.glyph_at(fonts, font, ch, px, 0)
+    }
+
+    /// [`Self::glyph`] rasterized at horizontal sub-pixel bin `sub`
+    /// (`0..SUBPIXEL_BINS`, see [`subpixel_split`]). The glyph's `x_offset`
+    /// already includes the shift, so it draws at the whole-pixel pen.
+    pub fn glyph_at(&mut self, fonts: &Fonts, font: FontId, ch: char, px: f32, sub: u8) -> Glyph {
+        let sub = sub.min(SUBPIXEL_BINS - 1);
         // Canonicalize to the same 1/8 px the key uses: the raster itself
         // must not depend on which fractional size was asked first.
         let px = if px.is_finite() && px > 0.0 {
@@ -689,7 +819,7 @@ impl GlyphCache {
         self.tick += 1;
         if is_ascii
             && self.ascii_key == Some((font, px_eighth))
-            && let Some(glyph) = self.ascii_slots[ch as usize]
+            && let Some(glyph) = self.ascii_slots[ascii_slot(ch, sub)]
         {
             return glyph;
         }
@@ -697,15 +827,16 @@ impl GlyphCache {
             font,
             ch,
             px_eighth,
+            sub,
         };
         if let Some(&mut (glyph, ref mut tick)) = self.glyphs.get_mut(&key) {
             *tick = self.tick;
             if is_ascii {
                 if self.ascii_key != Some((font, px_eighth)) {
                     self.ascii_key = Some((font, px_eighth));
-                    self.ascii_slots = [None; 128];
+                    self.ascii_slots = [None; ASCII_SLOTS];
                 }
-                self.ascii_slots[ch as usize] = Some(glyph);
+                self.ascii_slots[ascii_slot(ch, sub)] = Some(glyph);
             }
             return glyph;
         }
@@ -723,7 +854,13 @@ impl GlyphCache {
             return Self::empty(face.advance(ch, px), 0.0);
         }
         self.rasterizations += 1;
-        let (metrics, coverage) = face.rasterize(ch, px);
+        // A COLR colour glyph (emoji) is straight-alpha RGBA on an sRGB page;
+        // anything else is coverage.
+        let colour = face.rasterize_color(ch, px);
+        let is_colour = colour.is_some();
+        let (metrics, coverage) = colour.unwrap_or_else(|| {
+            face.rasterize_shifted(ch, px, f32::from(sub) / f32::from(SUBPIXEL_BINS))
+        });
         let width = metrics.width as u32;
         let height = metrics.height as u32;
         // Skip inserting 0x0 glyphs (whitespace) into the atlas so blank
@@ -731,7 +868,12 @@ impl GlyphCache {
         let glyph = if width == 0 || height == 0 {
             Self::empty(metrics.advance_width, metrics.xmin as f32)
         } else {
-            let region = match self.insert_coverage(&coverage, width, height) {
+            let inserted = if is_colour {
+                self.insert_color_srgb(&coverage, width, height)
+            } else {
+                self.insert_coverage(&coverage, width, height)
+            };
+            let region = match inserted {
                 Ok(region) => region,
                 Err(_) => {
                     // Oversized or over budget: an invisible glyph — and NOT
@@ -764,16 +906,16 @@ impl GlyphCache {
         {
             self.glyphs.remove(&eldest);
             if self.ascii_key == Some((eldest.font, eldest.px_eighth)) && (eldest.ch as u32) < 128 {
-                self.ascii_slots[eldest.ch as usize] = None;
+                self.ascii_slots[ascii_slot(eldest.ch, eldest.sub)] = None;
             }
         }
         self.glyphs.insert(key, (glyph, self.tick));
         if is_ascii {
             if self.ascii_key != Some((font, px_eighth)) {
                 self.ascii_key = Some((font, px_eighth));
-                self.ascii_slots = [None; 128];
+                self.ascii_slots = [None; ASCII_SLOTS];
             }
-            self.ascii_slots[ch as usize] = Some(glyph);
+            self.ascii_slots[ascii_slot(ch, sub)] = Some(glyph);
         }
         glyph
     }
@@ -1013,6 +1155,13 @@ fn missing_role_warn_count() -> usize {
         .map_or(0, |s| s.len())
 }
 
+/// Maps each grapheme's byte offset to its script face (`None` = hidden).
+///
+/// An emoji cluster is drawn as its first code point only: the first
+/// scalar takes the emoji face and every later scalar (VS16, ZWJ, skin
+/// tones, the rest of a flag or keycap) is hidden with zero advance. A
+/// ZWJ sequence or flag therefore shows its first code point's glyph, not
+/// the joined glyph: this path does not shape (no GSUB ligatures).
 #[cfg(not(target_os = "macos"))]
 fn cluster_font_map(fonts: &Fonts, font: FontId, text: &str) -> Vec<(usize, Option<FontId>)> {
     use unicode_segmentation::UnicodeSegmentation;
@@ -1029,7 +1178,14 @@ fn cluster_font_map(fonts: &Fonts, font: FontId, text: &str) -> Vec<(usize, Opti
                 }
             },
         };
-        map.push((index, face));
+        if role == roles::ScriptRole::Emoji && face.is_some() {
+            for (offset, _) in cluster.char_indices() {
+                let scalar_face = if offset == 0 { face } else { None };
+                map.push((index + offset, scalar_face));
+            }
+        } else {
+            map.push((index, face));
+        }
     }
     map
 }
@@ -1100,10 +1256,11 @@ pub fn layout(
                 .unwrap_or(0.0);
             stops.push((pen_x + kern, byte));
             if stored != ' ' {
-                let glyph = cache.glyph(fonts, font, stored, px);
+                let (whole, sub) = subpixel_split(pen_x + kern);
+                let glyph = cache.glyph_at(fonts, font, stored, px, sub);
                 glyphs.push(PositionedGlyph {
                     glyph,
-                    x: pen_x + kern + glyph.x_offset,
+                    x: whole + glyph.x_offset,
                     y: baseline + glyph.y_offset,
                     ch: stored,
                 });
@@ -1275,10 +1432,11 @@ pub fn layout(
                 // the primary font: metrics and ink must agree, or a
                 // registered role face advances like itself and draws
                 // someone else's glyphs.
-                let glyph = cache.glyph(fonts, face, ch, px);
+                let (whole, sub) = subpixel_split(pen_x + kern);
+                let glyph = cache.glyph_at(fonts, face, ch, px, sub);
                 out.glyphs.push(PositionedGlyph {
                     glyph,
-                    x: pen_x + kern + glyph.x_offset,
+                    x: whole + glyph.x_offset,
                     y: baseline + glyph.y_offset,
                     ch,
                 });
@@ -1629,6 +1787,51 @@ mod tests {
     }
 
     #[test]
+    fn subpixel_split_rounds_to_the_nearest_bin() {
+        assert_eq!(subpixel_split(3.0), (3.0, 0));
+        assert_eq!(subpixel_split(3.26), (3.0, 1));
+        assert_eq!(subpixel_split(3.5), (3.0, 2));
+        assert_eq!(subpixel_split(3.74), (3.0, 3));
+        // Past the last bin's midpoint: the next whole pixel, bin 0.
+        assert_eq!(subpixel_split(3.9), (4.0, 0));
+        assert_eq!(subpixel_split(-0.3), (-1.0, 3));
+    }
+
+    /// Sub-pixel bins rasterize distinct, shifted coverage and are cached
+    /// separately; the glyph's own offset never moves with the bin.
+    #[test]
+    fn subpixel_glyphs_are_shifted_rasters() {
+        let fonts = test_font();
+        let mut cache = cache();
+        let g0 = cache.glyph_at(&fonts, FontId(0), 'l', 16.0, 0);
+        let g2 = cache.glyph_at(&fonts, FontId(0), 'l', 16.0, 2);
+        assert_ne!(g0.region, g2.region, "each bin is its own raster");
+        assert!(g2.width >= g0.width);
+        let before = cache.rasterizations();
+        let again = cache.glyph_at(&fonts, FontId(0), 'l', 16.0, 2);
+        assert_eq!(again.region, g2.region);
+        assert_eq!(cache.rasterizations(), before, "bins are cached");
+    }
+
+    /// Laid-out text keeps the font's fractional advances: ten 'i's are ten
+    /// real advances wide, not ten rounded ones.
+    #[test]
+    fn layout_keeps_fractional_advances() {
+        let fonts = test_font();
+        let mut cache = cache();
+        let adv = fonts.get(FontId(0)).advance('i', 15.0);
+        let layout = layout(
+            &fonts,
+            &mut cache,
+            FontId(0),
+            15.0,
+            "iiiiiiiiii",
+            LayoutOptions::default(),
+        );
+        assert!((layout.width - adv * 10.0).abs() < 0.01);
+    }
+
+    #[test]
     fn tabs_and_spaces_advance() {
         let fonts = test_font();
         let mut cache = cache();
@@ -1641,7 +1844,11 @@ mod tests {
             LayoutOptions::default(),
         );
         assert_eq!(layout.glyphs.len(), 2, "tab produces no ink");
-        assert!(layout.glyphs[1].x > layout.glyphs[0].x + 16.0);
+        // 'b' starts at the first tab stop: four space widths in.
+        let stop = fonts.get(FontId(0)).advance(' ', 16.0) * 4.0;
+        let b_pen = layout.stops.iter().find(|s| s.1 == 2).expect("b stop").0;
+        assert!((b_pen - stop).abs() < 0.01, "b pen {b_pen} vs stop {stop}");
+        assert!(layout.glyphs[1].x > layout.glyphs[0].x + stop - 2.0);
     }
 
     /// A tab is not a fixed four-space advance: it lands the pen on the next
@@ -1661,13 +1868,13 @@ mod tests {
                 text,
                 Default::default(),
             );
-            let b = layout.glyphs.last().expect("b glyph");
-            // The pen position (x minus the bitmap bearing) must sit exactly
-            // on a tab stop.
-            let pen = b.x - b.glyph.x_offset;
+            // The pen position of the last character must sit exactly on a
+            // tab stop. Glyph x is whole-pixel (its sub-pixel part lives in
+            // the raster), so read the fractional caret stop instead.
+            let pen = layout.stops[layout.stops.len() - 2].0;
             let rem = pen % stop;
             assert!(
-                rem < 0.51 || rem > stop - 0.51,
+                rem < 0.01 || rem > stop - 0.01,
                 "{text:?}: pen {pen} is not on a {stop} tab stop"
             );
         }
@@ -1837,5 +2044,142 @@ mod tests {
                 samples[99]
             );
         }
+    }
+
+    /// The system emoji face's path when this machine has it; emoji tests
+    /// skip (with a note) everywhere else.
+    fn emoji_face_or_skip(test: &str) -> bool {
+        match system_emoji_path() {
+            Some(path) if path.exists() => true,
+            _ => {
+                eprintln!("{test}: skipped, no system emoji font");
+                false
+            }
+        }
+    }
+
+    #[test]
+    fn emoji_ascii_layout_never_loads_the_system_emoji_face() {
+        let fonts = test_font();
+        let mut cache = cache();
+        for (text, wrap) in [
+            ("Hello, world! 0123 ~{}", None),
+            ("Hello, world! 0123 ~{} wraps across lines", Some(60.0)),
+            ("café naïve Ω", Some(200.0)),
+        ] {
+            let options = LayoutOptions {
+                wrap_width: wrap,
+                ..LayoutOptions::default()
+            };
+            let _ = layout(&fonts, &mut cache, FontId(0), 16.0, text, options);
+        }
+        assert!(
+            fonts.system_emoji.get().is_none(),
+            "text without emoji must never read the system emoji face"
+        );
+    }
+
+    #[test]
+    fn emoji_absent_system_face_keeps_the_cluster_hidden() {
+        // Simulate a machine without seguiemj.ttf, whatever this one has.
+        let fonts = test_font();
+        fonts.system_emoji.set(None).expect("fresh registry");
+        let mut cache = cache();
+        let text = layout(
+            &fonts,
+            &mut cache,
+            FontId(0),
+            32.0,
+            "a😀b",
+            LayoutOptions::default(),
+        );
+        assert_eq!(text.glyphs.len(), 2, "the emoji draws nothing");
+        assert_eq!(text.stops.len(), 4, "its caret stop is kept");
+    }
+
+    #[test]
+    fn emoji_a_emoji_b_lays_out_three_glyphs_with_a_colour_page() {
+        if !emoji_face_or_skip("emoji_a_emoji_b") {
+            return;
+        }
+        let fonts = test_font();
+        let mut cache = cache();
+        let text = layout(
+            &fonts,
+            &mut cache,
+            FontId(0),
+            32.0,
+            "a😀b",
+            LayoutOptions::default(),
+        );
+        assert_eq!(text.glyphs.len(), 3, "a, the emoji and b");
+        let emoji = text.glyphs[1];
+        assert_eq!(emoji.ch, '😀');
+        let region = emoji.glyph.region;
+        assert_eq!(
+            cache.atlas().page_format(region.page),
+            crate::ui::atlas::AtlasFormat::RgbaSrgb,
+            "the colour glyph lands on an sRGB page"
+        );
+        let pixels = cache.atlas().region_pixels(region);
+        let coloured = pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|px| px[3] > 0 && !(px[0] == px[1] && px[1] == px[2]));
+        assert!(coloured, "the emoji bitmap has non-grey colour pixels");
+        // b starts one emoji advance after the emoji's pen position.
+        let emoji_face = fonts.get(fonts.role_face(ScriptRole::Emoji).expect("loaded above"));
+        let emoji_adv = emoji_face.advance('😀', 32.0);
+        // Glyph x is whole-pixel (the fraction lives in the raster's
+        // sub-pixel bin), so compare the fractional caret stops.
+        let pen = |byte: usize| text.stops.iter().find(|s| s.1 == byte).expect("stop").0;
+        assert!(
+            (pen(5) - pen(1) - emoji_adv).abs() < 0.01,
+            "b follows the emoji's own advance"
+        );
+    }
+
+    #[test]
+    fn emoji_vs16_is_dropped_and_the_heart_keeps_one_glyph() {
+        if !emoji_face_or_skip("emoji_vs16") {
+            return;
+        }
+        let fonts = test_font();
+        let mut cache = cache();
+        let text = layout(
+            &fonts,
+            &mut cache,
+            FontId(0),
+            32.0,
+            "\u{2764}\u{FE0F}",
+            LayoutOptions::default(),
+        );
+        assert_eq!(text.glyphs.len(), 1, "VS16 draws nothing");
+        let emoji_face = fonts.get(fonts.role_face(ScriptRole::Emoji).expect("loaded above"));
+        assert_eq!(
+            text.width,
+            emoji_face.advance('\u{2764}', 32.0),
+            "VS16 adds no advance"
+        );
+    }
+
+    #[test]
+    fn emoji_colour_raster_composites_palette_layers() {
+        if !emoji_face_or_skip("emoji_colour_raster") {
+            return;
+        }
+        let fonts = test_font();
+        let id = fonts
+            .role_face(ScriptRole::Emoji)
+            .expect("the system emoji face loads on first need");
+        let face = fonts.get(id);
+        let (metrics, rgba) = face
+            .rasterize_color('😀', 32.0)
+            .expect("U+1F600 is a COLR v0 colour glyph");
+        assert!(metrics.width > 0 && metrics.height > 0);
+        assert_eq!(rgba.len(), metrics.width * metrics.height * 4);
+        // A plain Roboto letter is not a colour glyph.
+        assert!(fonts.get(FontId(0)).rasterize_color('a', 32.0).is_none());
     }
 }

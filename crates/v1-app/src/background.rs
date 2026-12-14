@@ -18,12 +18,28 @@ use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// The working size of a static picture: long edge, in pixels.
+/// The longest edge a static picture is decoded at for display, in pixels. Stored copies keep
+/// their original resolution; this only bounds the in-memory frosted texture.
 const MAX_SIDE: u32 = 1280;
-/// The working size of an animated GIF or video background: long edge, in pixels.
-const MAX_VIDEO_SIDE: u32 = 720;
-/// Maximum frame rate of an animated background.
-const MAX_VIDEO_FPS: f32 = 24.0;
+/// Largest long edge an animated background is decoded at for live playback, in pixels.
+const PLAYBACK_MAX_SIDE: u32 = 720;
+/// Highest frame rate an animated background is played back at.
+const PLAYBACK_MAX_FPS: f32 = 24.0;
+/// Share of frames that must measure as duplicates before any are dropped on import.
+const MIN_DUPLICATE_SHARE: f64 = 0.03;
+/// Most consecutive frames a duplicate pass may drop, so a slow fade is never frozen for long.
+const MAX_DROP_RUN: u32 = 4;
+/// Worst 8x8-block mean absolute luma difference (at the measurement scale)
+/// at or below which a frame counts as a duplicate of the last kept frame.
+/// Measured on the bundled FFmpeg: conversion duplicates score at most 1.2,
+/// genuine slow motion at least 5.3, so 2.5 sits between them with margin.
+const DUPLICATE_BLOCK_MEAN_MAX: f64 = 2.5;
+/// Width cap for duplicate measurement decodes; large enough that block
+/// statistics stay meaningful, small enough that the pass stays cheap.
+const MEASURE_MAX_WIDTH: u32 = 640;
+/// Longest select expression (in filter arguments) built from dropped-frame
+/// ranges. Past this, dropping is skipped rather than risking argv limits.
+const MAX_SELECT_EXPR_LEN: usize = 8000;
 /// Maximum Gaussian sigma at full frost strength, in working pixels.
 const MAX_SIGMA: f32 = 26.0;
 
@@ -42,6 +58,7 @@ pub fn is_animated_path(path: &Path) -> bool {
 struct FfmpegCodecs {
     encoders: HashSet<String>,
     decoders: HashSet<String>,
+    filters: HashSet<String>,
 }
 
 impl FfmpegCodecs {
@@ -50,7 +67,8 @@ impl FfmpegCodecs {
         CACHE.get_or_init(|| {
             let encoders = query_ffmpeg_codecs(ffmpeg, "-encoders");
             let decoders = query_ffmpeg_codecs(ffmpeg, "-decoders");
-            FfmpegCodecs { encoders, decoders }
+            let filters = query_ffmpeg_filters(ffmpeg);
+            FfmpegCodecs { encoders, decoders, filters }
         })
     }
 
@@ -64,6 +82,10 @@ impl FfmpegCodecs {
 
     fn has_av1_dec(&self) -> bool {
         self.has_dec("libdav1d") || self.has_dec("libaom-av1") || self.has_dec("av1")
+    }
+
+    fn has_filter(&self, name: &str) -> bool {
+        self.filters.contains(name)
     }
 }
 
@@ -81,6 +103,26 @@ fn query_ffmpeg_codecs(ffmpeg: &Path, flag: &str) -> HashSet<String> {
         let mut parts = trimmed.split_whitespace();
         if let (Some(flags), Some(name)) = (parts.next(), parts.next()) {
             if flags.starts_with('V') && flags.len() >= 6 {
+                set.insert(name.to_owned());
+            }
+        }
+    }
+    set
+}
+
+fn query_ffmpeg_filters(ffmpeg: &Path) -> HashSet<String> {
+    let Ok(out) = hidden_command(ffmpeg)
+        .args(["-hide_banner", "-loglevel", "error", "-filters"])
+        .output()
+    else {
+        return HashSet::new();
+    };
+    let mut set = HashSet::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        // Format: " .. mpdecimate       V->V  ...", flags are two characters.
+        let mut parts = line.trim_start().split_whitespace();
+        if let (Some(flags), Some(name), Some(kind)) = (parts.next(), parts.next(), parts.next()) {
+            if flags.len() == 2 && kind.contains("->") {
                 set.insert(name.to_owned());
             }
         }
@@ -140,9 +182,10 @@ fn is_multi_frame_image(tools: &dream_media::Tools, path: &Path) -> bool {
         .is_ok_and(|n| n > 1)
 }
 
-/// Transcode a still image to a downscaled, metadata-free, storage-optimized managed copy.
+/// Transcode a still image to a metadata-free, storage-optimized managed copy at its original
+/// resolution.
 fn prepare_still_background(src: &Path, bg_dir: &Path, stamp: u128) -> Result<PathBuf, String> {
-    let image = dream_media::Image::open(src, MAX_SIDE).map_err(|e| e.to_string())?;
+    let image = dream_media::Image::open(src, 0).map_err(|e| e.to_string())?;
     let (w, h) = image.size();
     if w == 0 || h == 0 {
         return Err("That image has no pixels.".to_owned());
@@ -261,16 +304,30 @@ fn encode_still_ffmpeg(
     child.wait().is_ok_and(|s| s.success()) && dst.exists()
 }
 
-/// Transcode an animated GIF/WebP/video into a downscaled, audio-free, 8-bit 4:2:0,
-/// capped-FPS, modern-codec managed copy under `data_dir/backgrounds/`.
+/// Transcode an animated GIF/WebP/video into an audio-free, 8-bit 4:2:0, modern-codec managed
+/// copy under `data_dir/backgrounds/`. The copy keeps the original resolution and frame timing;
+/// duplicate frames are dropped only when measured to be a meaningful share of the source.
 fn prepare_animated_background(src: &Path, bg_dir: &Path, stamp: u128) -> Result<PathBuf, String> {
     let tools = dream_media::Tools::discover().map_err(|e| e.to_string())?;
     let codecs = FfmpegCodecs::discover(&tools.ffmpeg);
-    let (w, h, fps) = probe_video(&tools, src)?;
-    // Ensure even dimensions for yuv420p.
-    let w = (w & !1).max(2);
-    let h = (h & !1).max(2);
-    let vf = format!("scale={w}:{h}:flags=lanczos,fps={fps:.2}");
+    let (orig_w, orig_h, _) = probe_video(&tools, src)?;
+    // Even dimensions for yuv420p; an odd source loses at most one pixel per axis.
+    let w = (orig_w & !1).max(2);
+    let h = (orig_h & !1).max(2);
+    let mut filters = Vec::new();
+    if (w, h) != (orig_w, orig_h) {
+        filters.push(format!("scale={w}:{h}:flags=lanczos"));
+    }
+    let dedupe = duplicate_frame_filter(&tools, src, orig_w, orig_h);
+    // Dropping frames needs variable timing so each kept frame keeps its original timestamp.
+    // Otherwise the source timing passes through untouched.
+    let fps_mode = if let Some(filter) = &dedupe {
+        filters.push(filter.clone());
+        "vfr"
+    } else {
+        "passthrough"
+    };
+    let vf = filters.join(",");
 
     struct Candidate<'a> {
         ext: &'a str,
@@ -342,19 +399,11 @@ fn prepare_animated_background(src: &Path, bg_dir: &Path, stamp: u128) -> Result
         let mut cmd = hidden_command(&tools.ffmpeg);
         cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-nostdin", "-i"])
             .arg(src)
-            .args([
-                "-an",
-                "-sn",
-                "-dn",
-                "-map_metadata",
-                "-1",
-                "-vf",
-                &vf,
-                "-c:v",
-                c.encoder,
-                "-pix_fmt",
-                "yuv420p",
-            ])
+            .args(["-an", "-sn", "-dn", "-map_metadata", "-1"]);
+        if !vf.is_empty() {
+            cmd.args(["-vf", vf.as_str()]);
+        }
+        cmd.args(["-fps_mode", fps_mode, "-c:v", c.encoder, "-pix_fmt", "yuv420p"])
             .args(c.args);
         if c.faststart {
             cmd.args(["-movflags", "+faststart"]);
@@ -769,7 +818,207 @@ fn decode(generation: u64, path: &Path, strength: f32, use_bc7: bool) -> Msg {
     }
 }
 
-/// Probe `(width, height, fps)` of a GIF or video using `ffprobe`.
+/// Measure how many frames of `src` are duplicates, and return a filter that drops them when
+/// they are worth dropping. With `mpdecimate` available (most builds) both counts come from
+/// FFmpeg decode passes. The bundled build lacks that filter, so there the frames are measured
+/// here (see [`measured_keep_indices`]) and dropped with a `select` expression over the dropped
+/// ranges. Nothing is dropped if measurement fails or the duplicate share is under
+/// [`MIN_DUPLICATE_SHARE`].
+fn duplicate_frame_filter(
+    tools: &dream_media::Tools,
+    src: &Path,
+    orig_w: u32,
+    orig_h: u32,
+) -> Option<String> {
+    let codecs = FfmpegCodecs::discover(&tools.ffmpeg);
+    if codecs.has_filter("mpdecimate") {
+        let total = count_video_frames(tools, src, None)?;
+        let filter = format!("mpdecimate=max={MAX_DROP_RUN}");
+        let kept = count_video_frames(tools, src, Some(&filter))?;
+        let dropped = total.checked_sub(kept)?;
+        return (total > 0 && dropped as f64 >= total as f64 * MIN_DUPLICATE_SHARE).then_some(filter);
+    }
+    if !codecs.has_filter("select") {
+        return None;
+    }
+    let (keep, total) = measured_keep_indices(tools, src, orig_w, orig_h)?;
+    let dropped = total.checked_sub(keep.len() as u64)?;
+    if total == 0 || (dropped as f64) < total as f64 * MIN_DUPLICATE_SHARE {
+        return None;
+    }
+    drop_select_filter(&keep, total)
+}
+
+/// Decode `src` to small grayscale frames and classify each frame against the last kept one:
+/// a frame is a duplicate when its worst 8x8 block mean absolute difference stays at or below
+/// [`DUPLICATE_BLOCK_MEAN_MAX`]. The worst-block criterion (the same idea as `mpdecimate`) is
+/// what separates conversion duplicates from genuine slow motion, where every frame differs a
+/// little almost everywhere but some block differs a lot. Returns the kept frame indices and
+/// the total frame count, or `None` when the decode fails.
+fn measured_keep_indices(
+    tools: &dream_media::Tools,
+    src: &Path,
+    orig_w: u32,
+    orig_h: u32,
+) -> Option<(Vec<u64>, u64)> {
+    use std::io::Read;
+    let (mw, mh) = measure_size(orig_w, orig_h);
+    let mut cmd = hidden_command(&tools.ffmpeg);
+    cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-i"])
+        .arg(src)
+        .args(["-map", "0:v:0", "-an", "-sn", "-dn"])
+        .args(["-vf", &format!("scale={mw}:{mh}"), "-pix_fmt", "gray", "-f", "rawvideo", "-"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let mut child = cmd.spawn().ok()?;
+    let mut pipe = child.stdout.take()?;
+    let frame_size = mw as usize * mh as usize;
+    let mut keep: Vec<u64> = Vec::new();
+    let mut last_kept: Option<Vec<u8>> = None;
+    let mut index: u64 = 0;
+    let mut frame = vec![0u8; frame_size];
+    loop {
+        // A partial tail frame (or any read failure) ends the measurement;
+        // the exit status check below decides whether the result is usable.
+        if pipe.read_exact(&mut frame).is_err() {
+            break;
+        }
+        let duplicate = match &last_kept {
+            Some(prev) => {
+                worst_block_mean(prev, &frame, mw as usize, mh as usize)
+                    <= DUPLICATE_BLOCK_MEAN_MAX
+            }
+            None => false,
+        };
+        if !duplicate {
+            keep.push(index);
+            last_kept = Some(frame.clone());
+        }
+        index += 1;
+    }
+    if !child.wait().is_ok_and(|s| s.success()) || index == 0 {
+        return None;
+    }
+    Some((keep, index))
+}
+
+fn measure_size(orig_w: u32, orig_h: u32) -> (u32, u32) {
+    let orig_w = orig_w.max(2);
+    let orig_h = orig_h.max(2);
+    if orig_w <= MEASURE_MAX_WIDTH {
+        return (orig_w, orig_h);
+    }
+    let h = (orig_h as u64 * MEASURE_MAX_WIDTH as u64) / orig_w as u64;
+    (MEASURE_MAX_WIDTH, (h.max(2) / 2 * 2) as u32)
+}
+
+/// Largest per-block mean absolute difference between two grayscale frames,
+/// over 8x8 blocks (edge blocks are clipped).
+fn worst_block_mean(a: &[u8], b: &[u8], w: usize, h: usize) -> f64 {
+    let mut worst = 0.0f64;
+    let mut by = 0usize;
+    while by < h {
+        let bh = (h - by).min(8);
+        let mut bx = 0usize;
+        while bx < w {
+            let bw = (w - bx).min(8);
+            let mut sum: u64 = 0;
+            for y in by..by + bh {
+                let row_a = &a[y * w + bx..y * w + bx + bw];
+                let row_b = &b[y * w + bx..y * w + bx + bw];
+                sum += row_a
+                    .iter()
+                    .zip(row_b)
+                    .map(|(x, y)| x.abs_diff(*y) as u64)
+                    .sum::<u64>();
+            }
+            let mean = sum as f64 / (bw * bh) as f64;
+            if mean > worst {
+                worst = mean;
+            }
+            bx += 8;
+        }
+        by += 8;
+    }
+    worst
+}
+
+/// Build a `select` filter dropping every frame not in `keep` (sorted frame
+/// indices out of `total`), as dropped ranges joined with `between(n,..)` expressions.
+/// `None` when nothing is dropped or the expression would exceed
+/// [`MAX_SELECT_EXPR_LEN`].
+fn drop_select_filter(keep: &[u64], total: u64) -> Option<String> {
+    let mut ranges: Vec<(u64, u64)> = Vec::new();
+    let mut run_start: Option<u64> = None;
+    let mut ki = 0usize;
+    for n in 0..total {
+        let dropped = if ki < keep.len() && keep[ki] == n {
+            ki += 1;
+            false
+        } else {
+            true
+        };
+        match (dropped, run_start) {
+            (true, None) => run_start = Some(n),
+            (false, Some(start)) => {
+                ranges.push((start, n - 1));
+                run_start = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(start) = run_start {
+        ranges.push((start, total - 1));
+    }
+    if ranges.is_empty() {
+        return None;
+    }
+    let expr: String = ranges
+        .iter()
+        .map(|(lo, hi)| format!("between(n,{lo},{hi})"))
+        .collect::<Vec<_>>()
+        .join("+");
+    if expr.len() > MAX_SELECT_EXPR_LEN {
+        return None;
+    }
+    Some(format!("select='not({expr})'"))
+}
+
+/// Count the frames `ffmpeg` produces from the first video stream, optionally through `filter`.
+fn count_video_frames(tools: &dream_media::Tools, src: &Path, filter: Option<&str>) -> Option<u64> {
+    let mut cmd = hidden_command(&tools.ffmpeg);
+    cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-i"])
+        .arg(src)
+        .args(["-map", "0:v:0", "-an", "-sn", "-dn"]);
+    if let Some(filter) = filter {
+        cmd.args(["-vf", filter]);
+    }
+    // Passthrough stops ffmpeg from duplicating frames to fill a constant rate, which would hide
+    // the very gaps being measured.
+    let out = cmd
+        .args([
+            "-fps_mode",
+            "passthrough",
+            "-progress",
+            "pipe:1",
+            "-nostats",
+            "-f",
+            "null",
+            "-",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| line.strip_prefix("frame="))
+        .filter_map(|n| n.trim().parse::<u64>().ok())
+        .last()
+}
+
+/// Probe `(width, height, fps)` of a GIF or video at its original size using `ffprobe`.
 fn probe_video(tools: &dream_media::Tools, path: &Path) -> Result<(u32, u32, f32), String> {
     let mut cmd = hidden_command(&tools.ffprobe);
     cmd.args([
@@ -807,15 +1056,20 @@ fn probe_video(tools: &dream_media::Tools, path: &Path) -> Result<(u32, u32, f32
     } else {
         fps_str.parse().unwrap_or(24.0)
     };
-    let fps = if fps.is_finite() {
-        fps.clamp(10.0, MAX_VIDEO_FPS)
+    let fps = if fps.is_finite() && fps > 0.0 {
+        fps
     } else {
-        MAX_VIDEO_FPS
+        24.0
     };
+    Ok((orig_w, orig_h, fps))
+}
 
+/// The size and frame rate a live animated background is played back at. Playback runs the
+/// CPU frost pipeline every frame, so it is capped even though the stored copy keeps the original.
+fn playback_format(orig_w: u32, orig_h: u32, fps: f32) -> (u32, u32, f32) {
     let long = orig_w.max(orig_h);
-    let (w, h) = if long > MAX_VIDEO_SIDE {
-        let scale = MAX_VIDEO_SIDE as f32 / long as f32;
+    let (w, h) = if long > PLAYBACK_MAX_SIDE {
+        let scale = PLAYBACK_MAX_SIDE as f32 / long as f32;
         (
             ((orig_w as f32 * scale).round() as u32).max(2),
             ((orig_h as f32 * scale).round() as u32).max(2),
@@ -823,7 +1077,7 @@ fn probe_video(tools: &dream_media::Tools, path: &Path) -> Result<(u32, u32, f32
     } else {
         (orig_w, orig_h)
     };
-    Ok((w, h, fps))
+    (w, h, fps.clamp(10.0, PLAYBACK_MAX_FPS))
 }
 
 fn stream_animated(
@@ -846,7 +1100,7 @@ fn stream_animated(
         Err(e) => return failed(e.to_string()),
     };
     let (w, h, fps) = match probe_video(&tools, path) {
-        Ok(v) => v,
+        Ok((orig_w, orig_h, raw_fps)) => playback_format(orig_w, orig_h, raw_fps),
         Err(e) => return failed(e),
     };
     let frame_bytes = (w as usize) * (h as usize) * 4;
@@ -951,9 +1205,191 @@ fn stream_animated(
     let _ = watcher.join();
 }
 
+/// Goose-backed kernels (feature `goose-background`).
+///
+/// The Goose DLL's exports may only be called from the thread that ran
+/// `goose_init`, so every call is funnelled through one dedicated
+/// thread that owns the runtime for the life of the process. The
+/// threaded Goose frost measured ~6.8x faster than serial at 1080p in
+/// its harness and is byte-identical; if the thread ever dies (or BC7
+/// answers an unexpected length), callers fall back to the pure-Rust
+/// kernels below, which stay the reference implementations.
+#[cfg(feature = "goose-background")]
+mod goose_ffi {
+    use std::ffi::{c_char, c_int, CString};
+    use std::sync::mpsc::{channel, Sender};
+    use std::sync::OnceLock;
+    use std::thread;
+
+    #[repr(C)]
+    struct SlU8 {
+        data: *mut u8,
+        len: i64,
+    }
+
+    // Dynamic loading, not import-lib linking: every Goose DLL exports
+    // `goose_init`, and MSVC binds all modules' goose_init references
+    // to the first DLL defining it, leaving other runtimes
+    // uninitialized when several Goose DLLs share one binary.
+    type FnInit = unsafe extern "C" fn(c_int, *mut *mut c_char);
+
+    #[derive(Clone, Copy)]
+    struct Native {
+        init: FnInit,
+        v1_frost_rgba: unsafe extern "C" fn(SlU8, u32, u32, f32),
+        v1_bc7_rgba: unsafe extern "C" fn(SlU8, u32, u32, SlU8) -> u32,
+    }
+
+    extern "system" {
+        fn LoadLibraryW(name: *const u16) -> *mut std::ffi::c_void;
+        fn GetProcAddress(
+            module: *mut std::ffi::c_void,
+            name: *const c_char,
+        ) -> *mut std::ffi::c_void;
+    }
+
+    static NATIVE: OnceLock<Native> = OnceLock::new();
+
+    fn load() -> Option<Native> {
+        unsafe {
+            let name: Vec<u16> = "v1background.dll"
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let h = LoadLibraryW(name.as_ptr());
+            if h.is_null() {
+                return None;
+            }
+            macro_rules! sym {
+                ($name:literal, $t:ty) => {{
+                    let p = GetProcAddress(h, concat!($name, "\0").as_ptr() as *const c_char);
+                    if p.is_null() {
+                        return None;
+                    }
+                    std::mem::transmute::<*mut std::ffi::c_void, $t>(p)
+                }};
+            }
+            Some(Native {
+                init: sym!("goose_init", FnInit),
+                v1_frost_rgba: sym!("v1_frost_rgba", unsafe extern "C" fn(SlU8, u32, u32, f32)),
+                v1_bc7_rgba: sym!(
+                    "v1_bc7_rgba",
+                    unsafe extern "C" fn(SlU8, u32, u32, SlU8) -> u32
+                ),
+            })
+        }
+    }
+
+    fn native() -> Native {
+        *NATIVE.get().expect("goose thread sets Native before serving jobs")
+    }
+
+    type Job = Box<dyn FnOnce() + Send>;
+    static TX: OnceLock<Sender<Job>> = OnceLock::new();
+
+    fn tx() -> Sender<Job> {
+        TX.get_or_init(|| {
+            let (tx, rx) = channel::<Job>();
+            thread::spawn(move || {
+                let Some(native) = load() else {
+                    return;
+                };
+                let _ = NATIVE.set(native);
+                let args: Vec<CString> = std::env::args()
+                    .map(|a| CString::new(a).unwrap_or_default())
+                    .collect();
+                let mut ptrs: Vec<*mut c_char> =
+                    args.iter().map(|a| a.as_ptr() as *mut c_char).collect();
+                // Safety: args/ptrs outlive the call; Goose copies what
+                // it keeps. This thread is the only goose_init caller.
+                unsafe { (native.init)(ptrs.len() as c_int, ptrs.as_mut_ptr()) };
+                while let Ok(job) = rx.recv() {
+                    job();
+                }
+            });
+            tx
+        })
+        .clone()
+    }
+
+    fn call<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+        let (reply_tx, reply_rx) = channel();
+        tx().send(Box::new(move || {
+            let _ = reply_tx.send(f());
+        }))
+        .ok()?;
+        reply_rx.recv().ok()
+    }
+
+    fn sl(data: *mut u8, len: usize) -> SlU8 {
+        SlU8 {
+            data,
+            len: len as i64,
+        }
+    }
+
+    /// Frosts a copy on the Goose thread and returns it. The caller
+    /// owns the length contract; Goose validates lengths itself and
+    /// no-ops on mismatch, which would surface as unchanged pixels.
+    pub fn frost(rgba: &[u8], width: u32, height: u32, strength: f32) -> Option<Vec<u8>> {
+        let mut buf = rgba.to_vec();
+        call(move || {
+            // Safety: buf outlives the call (moved into the job); the
+            // slice length matches width*height*4 on the Rust side and
+            // Goose re-validates before writing.
+            unsafe {
+                (native().v1_frost_rgba)(
+                    sl(buf.as_mut_ptr(), buf.len()),
+                    width,
+                    height,
+                    strength,
+                )
+            };
+            buf
+        })
+    }
+
+    pub fn bc7(rgba: &[u8], width: u32, height: u32, expected: usize) -> Option<Vec<u8>> {
+        let input = rgba.to_vec();
+        call(move || {
+            let mut out = vec![0u8; expected];
+            // Safety: input is only read through a const slice on the
+            // Goose side; out holds exactly the BC7 size for w*h and
+            // Goose writes nothing when it does not fit.
+            let written = unsafe {
+                (native().v1_bc7_rgba)(
+                    sl(input.as_ptr() as *mut u8, input.len()),
+                    width,
+                    height,
+                    sl(out.as_mut_ptr(), out.len()),
+                )
+            };
+            (written as usize == expected).then_some(out)
+        })
+        .flatten()
+    }
+}
+
 /// Three-pass separable box blur (converges to a smooth Gaussian blur with zero boxy artifacts)
 /// plus adaptive luminance shading so text over the background always stays readable.
+#[cfg(feature = "goose-background")]
 fn frost(rgba: &mut [u8], width: u32, height: u32, strength: f32) {
+    if width == 0 || height == 0 {
+        frost_rust(rgba, width, height, strength);
+        return;
+    }
+    match goose_ffi::frost(rgba, width, height, strength) {
+        Some(done) if done.len() == rgba.len() => rgba.copy_from_slice(&done),
+        _ => frost_rust(rgba, width, height, strength),
+    }
+}
+
+#[cfg(not(feature = "goose-background"))]
+fn frost(rgba: &mut [u8], width: u32, height: u32, strength: f32) {
+    frost_rust(rgba, width, height, strength)
+}
+
+fn frost_rust(rgba: &mut [u8], width: u32, height: u32, strength: f32) {
     if width == 0 || height == 0 {
         return;
     }
@@ -1061,7 +1497,22 @@ fn box_blur_pass(rgba: &mut [u8], temp: &mut [u8], width: u32, height: u32, radi
 
 /// Compress an RGBA8 image into BC7 Mode 6 (1 byte/pixel, 4:1 VRAM compression).
 /// Uses 7-bit endpoints + shared P-bit (effective 8-bit precision) and 4-bit indices per 4x4 block.
+#[cfg(feature = "goose-background")]
 pub fn encode_bc7_rgba(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
+    if width == 0 || height == 0 {
+        return encode_bc7_rgba_rust(rgba, width, height);
+    }
+    let expected = (width.div_ceil(4) as usize) * (height.div_ceil(4) as usize) * 16;
+    goose_ffi::bc7(rgba, width, height, expected)
+        .unwrap_or_else(|| encode_bc7_rgba_rust(rgba, width, height))
+}
+
+#[cfg(not(feature = "goose-background"))]
+pub fn encode_bc7_rgba(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
+    encode_bc7_rgba_rust(rgba, width, height)
+}
+
+fn encode_bc7_rgba_rust(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
     let bw = width.div_ceil(4) as usize;
     let bh = height.div_ceil(4) as usize;
     let mut out = vec![0u8; bw * bh * 16];
@@ -1238,6 +1689,13 @@ mod tests {
     }
 
     #[test]
+    fn playback_caps_size_and_rate_without_touching_the_stored_format() {
+        assert_eq!(playback_format(1920, 1080, 60.0), (720, 405, 24.0));
+        assert_eq!(playback_format(640, 480, 12.0), (640, 480, 12.0));
+        assert_eq!(playback_format(640, 480, 2.0), (640, 480, 10.0));
+    }
+
+    #[test]
     fn a_missing_picture_is_an_error() {
         assert!(decode_file(Path::new("no-such-background.png")).is_err());
     }
@@ -1278,6 +1736,61 @@ mod tests {
         // Pruning should remove unreferenced files.
         prune_unused_backgrounds(&dir, &[]);
         assert!(!managed.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// With FFmpeg present (the bundled build in normal runs), an animated
+    /// background keeps its original size and timing, and frames duplicated
+    /// by a frame-rate conversion are measured and dropped. Skipped when no
+    /// FFmpeg is discoverable, like the dream-media tests.
+    #[test]
+    fn animated_backgrounds_keep_original_size_and_drop_measured_duplicates() {
+        let Ok(tools) = dream_media::Tools::discover() else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("v1-bg-anim-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("dup.mp4");
+        // 10 unique frames per second duplicated up to 30 fps for 2 seconds:
+        // about 60 frames carrying 20 pictures.
+        let made = hidden_command(&tools.ffmpeg)
+            .args(["-y", "-hide_banner", "-loglevel", "error", "-nostdin"])
+            .args(["-f", "lavfi", "-i", "testsrc=size=160x120:rate=10"])
+            .args(["-vf", "fps=30", "-t", "2", "-c:v", "mpeg4", "-pix_fmt", "yuv420p"])
+            .arg(&src)
+            .status();
+        assert!(made.is_ok_and(|s| s.success()), "source clip generation failed");
+        let source_frames = count_video_frames(&tools, &src, None).expect("source frames");
+
+        let managed = prepare_background_media(&src, &dir).expect("animated background prepares");
+        assert!(managed.starts_with(dir.join("backgrounds")));
+        assert!(managed.exists());
+        let (w, h, _) = probe_video(&tools, &managed).expect("managed copy probes");
+        assert_eq!((w, h), (160, 120), "original size is kept");
+        let kept = count_video_frames(&tools, &managed, None).expect("managed frames");
+        assert!(
+            kept < source_frames / 2 && kept >= 10,
+            "duplicates dropped: source {source_frames} frames, kept {kept}"
+        );
+
+        // A clip with no duplicates (every frame unique at its native rate)
+        // must keep (nearly) all of them: slow genuine motion is not dropped.
+        let nodup = dir.join("nodup.mp4");
+        let made = hidden_command(&tools.ffmpeg)
+            .args(["-y", "-hide_banner", "-loglevel", "error", "-nostdin"])
+            .args(["-f", "lavfi", "-i", "testsrc=size=160x120:rate=30"])
+            .args(["-t", "2", "-c:v", "mpeg4", "-pix_fmt", "yuv420p"])
+            .arg(&nodup)
+            .status();
+        assert!(made.is_ok_and(|s| s.success()), "nodup clip generation failed");
+        let nodup_frames = count_video_frames(&tools, &nodup, None).expect("nodup frames");
+        let managed = prepare_background_media(&nodup, &dir).expect("nodup background prepares");
+        let kept = count_video_frames(&tools, &managed, None).expect("nodup managed frames");
+        assert!(
+            kept * 20 >= nodup_frames * 19,
+            "unique frames kept: source {nodup_frames}, kept {kept}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

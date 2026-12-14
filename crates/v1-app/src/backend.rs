@@ -55,6 +55,29 @@ pub enum Command {
     Shutdown,
 }
 
+impl Command {
+    /// The routing kind code shared with the Goose backend module
+    /// (`native/backend/backend/backend.goose`): Search 0, Play 1, Preload 2,
+    /// Cover 3, Lyrics 4, Artist 5, Album 6, Length 7, SongMeta 8,
+    /// Download 9, KeepCover 10, Shutdown 11.
+    fn kind(&self) -> i64 {
+        match self {
+            Command::Search(_) => 0,
+            Command::Play(_) => 1,
+            Command::Preload(_) => 2,
+            Command::Cover(_) => 3,
+            Command::Lyrics(_) => 4,
+            Command::Artist(_) => 5,
+            Command::Album(_) => 6,
+            Command::Length(_) => 7,
+            Command::SongMeta(_) => 8,
+            Command::Download(_) => 9,
+            Command::KeepCover(_) => 10,
+            Command::Shutdown => 11,
+        }
+    }
+}
+
 /// A resolved track, already registered with the proxy.
 #[derive(Debug, Clone)]
 pub struct Ready {
@@ -143,6 +166,107 @@ const DOWNLOAD_BITRATE: &str = "128k";
 /// How many songs download at once. Few, and at a low process priority, so it stays unnoticed.
 const DOWNLOADS_AT_ONCE: usize = 2;
 
+/// The preload gate admits one at a time (see `Net::preload`).
+const PRELOAD_AT_ONCE: usize = 1;
+
+// ---- routing policy ---------------------------------------------------------
+//
+// Pure decisions over the command kind: which event refuses an unservable
+// command, how the serve loop dispatches it, the gate limits, and the
+// bootstrap retry backoff. With `--features goose-backend` these tables
+// live in Goose (`native/backend/backend/`); the `_rust` functions below
+// are the fallback and the test oracle. Execution (tokio tasks, channel
+// sends, semaphores) stays in Rust either way.
+
+/// Refusal event code for a command kind, or -1 when the refusal is silent:
+/// 0 SearchFailed, 1 PlayFailed, 2 Lyrics, 3 Artist, 4 Album, 5 Length,
+/// 6 SongMeta, 7 DownloadFailed, 8 CoverFailed.
+fn refuse_code(kind: i64) -> i64 {
+    #[cfg(feature = "goose-backend")]
+    if let Some(code) = goose_ffi::refuse_event(kind) {
+        return code;
+    }
+    refuse_code_rust(kind)
+}
+
+fn refuse_code_rust(kind: i64) -> i64 {
+    match kind {
+        0 => 0,
+        1 => 1,
+        4 => 2,
+        5 => 3,
+        6 => 4,
+        7 => 5,
+        8 => 6,
+        9 => 7,
+        3 => 8,
+        _ => -1,
+    }
+}
+
+/// Serve-loop dispatch for a command kind: 0 abort the previous search and
+/// spawn, 1 abort the previous play and spawn, 2 spawn an independent task,
+/// 3 shut down, -1 unknown (the caller's match handles it).
+fn dispatch_code(kind: i64) -> i64 {
+    #[cfg(feature = "goose-backend")]
+    if let Some(code) = goose_ffi::dispatch(kind) {
+        return code;
+    }
+    dispatch_code_rust(kind)
+}
+
+fn dispatch_code_rust(kind: i64) -> i64 {
+    match kind {
+        0 => 0,
+        1 => 1,
+        11 => 3,
+        2..=10 => 2,
+        _ => -1,
+    }
+}
+
+/// Concurrency limit for a gated command kind, -1 for ungated kinds.
+fn gate_code(kind: i64) -> i64 {
+    #[cfg(feature = "goose-backend")]
+    if let Some(limit) = goose_ffi::gate_limit(kind) {
+        return limit;
+    }
+    gate_code_rust(kind)
+}
+
+fn gate_code_rust(kind: i64) -> i64 {
+    match kind {
+        2 => PRELOAD_AT_ONCE as i64,
+        3 => COVERS_AT_ONCE as i64,
+        7 => LENGTHS_AT_ONCE as i64,
+        8 => META_AT_ONCE as i64,
+        9 => DOWNLOADS_AT_ONCE as i64,
+        _ => -1,
+    }
+}
+
+/// Bootstrap retry wait after `attempt` failures: 1s doubling, 15s cap.
+fn retry_wait_ms(attempt: i64) -> i64 {
+    #[cfg(feature = "goose-backend")]
+    if let Some(ms) = goose_ffi::retry_wait_ms(attempt) {
+        return ms;
+    }
+    retry_wait_ms_rust(attempt)
+}
+
+fn retry_wait_ms_rust(attempt: i64) -> i64 {
+    let mut ms: i64 = 1000;
+    let mut i: i64 = 0;
+    while i < attempt {
+        ms *= 2;
+        if ms >= 15000 {
+            return 15000;
+        }
+        i += 1;
+    }
+    ms
+}
+
 /// Where a kept cover lives.
 fn kept_cover_path(data_dir: &Path, url: &str) -> PathBuf {
     data_dir.join("covers").join(cover_key(url))
@@ -212,9 +336,22 @@ fn encode(ffmpeg: &Path, url: &str, part: &Path, done: &Path, job: &Job) -> Resu
 /// room for a 4x display and still keeps a screenful of covers to a few megabytes.
 const COVER_SIZE: u32 = 256;
 
+/// Largest cover body accepted. Sized covers are far smaller; this only bounds a
+/// hostile or broken origin. See `httpget::get_capped`.
+const COVER_CAP: usize = 16 * 1024 * 1024;
+
 /// The URL to actually fetch: Google's image host takes the size in the URL, and search results
-/// carry a tiny one.
+/// carry a tiny one. With `--features goose-backend` the rewrite runs in Goose; any transport
+/// failure falls back to [`cover_url_rust`].
 fn cover_url(url: &str) -> String {
+    #[cfg(feature = "goose-backend")]
+    if let Some(rewritten) = goose_ffi::cover_url(url) {
+        return rewritten;
+    }
+    cover_url_rust(url)
+}
+
+fn cover_url_rust(url: &str) -> String {
     let sized_host = url.contains("googleusercontent.com") || url.contains("ggpht.com");
     match url.rfind('=') {
         Some(at) if sized_host && url[at + 1..].starts_with('w') => {
@@ -232,17 +369,7 @@ async fn fetch_cover(
     // A cover kept for a saved item is read from disk, so it shows offline and without a request.
     let bytes = match tokio::fs::read(kept_cover_path(data_dir, url)).await {
         Ok(bytes) => bytes,
-        Err(_) => http
-            .get(cover_url(url))
-            .send()
-            .await
-            .ok()?
-            .error_for_status()
-            .ok()?
-            .bytes()
-            .await
-            .ok()?
-            .to_vec(),
+        Err(_) => crate::httpget::get_capped(http, &cover_url(url), COVER_CAP).await?,
     };
     tokio::task::spawn_blocking(move || {
         let image = image::load_from_memory(&bytes).ok()?;
@@ -481,13 +608,8 @@ impl Net {
         if tokio::fs::try_exists(&path).await.unwrap_or(false) {
             return;
         }
-        let Ok(response) = self.http.get(cover_url(&url)).send().await else {
-            return;
-        };
-        let Ok(response) = response.error_for_status() else {
-            return;
-        };
-        let Ok(bytes) = response.bytes().await else {
+        let Some(bytes) = crate::httpget::get_capped(&self.http, &cover_url(&url), COVER_CAP).await
+        else {
             return;
         };
         if let Some(parent) = path.parent() {
@@ -569,35 +691,38 @@ impl Net {
 /// a reply that will never come.
 fn refuse(command: Command, events: &Sender<Event>, message: &str) {
     let message = message.to_owned();
-    let _ = match command {
-        Command::Search(query) => events.send(Event::SearchFailed(query, message)),
-        Command::Play(video_id) => events.send(Event::PlayFailed(video_id, message)),
-        Command::Lyrics(query) => events.send(Event::Lyrics {
+    // The routing table (Goose under the feature, Rust otherwise) picks the
+    // event; this match only builds it. A silent kind (-1) and any mismatch
+    // send nothing, as Preload/KeepCover/Shutdown always did.
+    let _ = match (refuse_code(command.kind()), command) {
+        (0, Command::Search(query)) => events.send(Event::SearchFailed(query, message)),
+        (1, Command::Play(video_id)) => events.send(Event::PlayFailed(video_id, message)),
+        (2, Command::Lyrics(query)) => events.send(Event::Lyrics {
             video_id: query.video_id,
             lookup: Lookup::Unavailable(message),
         }),
-        Command::Artist(id) => events.send(Event::Artist {
+        (3, Command::Artist(id)) => events.send(Event::Artist {
             id,
             result: Err(message),
         }),
-        Command::Album(id) => events.send(Event::Album {
+        (4, Command::Album(id)) => events.send(Event::Album {
             id,
             result: Err(message),
         }),
-        Command::Length(video_id) => events.send(Event::Length {
+        (5, Command::Length(video_id)) => events.send(Event::Length {
             video_id,
             seconds: None,
         }),
-        Command::SongMeta(song) => events.send(Event::SongMeta {
+        (6, Command::SongMeta(song)) => events.send(Event::SongMeta {
             video_id: song.video_id,
             hit: None,
         }),
-        Command::Download(job) => events.send(Event::DownloadFailed {
+        (7, Command::Download(job)) => events.send(Event::DownloadFailed {
             video_id: job.video_id,
             message,
         }),
-        Command::Cover(url) => events.send(Event::CoverFailed(url)),
-        Command::Preload(_) | Command::KeepCover(_) | Command::Shutdown => Ok(()),
+        (8, Command::Cover(url)) => events.send(Event::CoverFailed(url)),
+        _ => Ok(()),
     };
 }
 
@@ -608,7 +733,7 @@ async fn connect_with_retry(
     commands: &mut UnboundedReceiver<Command>,
     events: &Sender<Event>,
 ) -> Option<(InnerTube, WebConfig)> {
-    let mut wait = Duration::from_secs(1);
+    let mut attempt: i64 = 0;
     loop {
         let error = match connect(TransportConfig::default(), Default::default()).await {
             Ok(connected) => return Some(connected),
@@ -616,7 +741,9 @@ async fn connect_with_retry(
         };
         let message = format!("Could not reach YouTube Music: {error}");
         let _ = events.send(Event::Fatal(message.clone()));
-        let retry = tokio::time::sleep(wait);
+        let retry = tokio::time::sleep(Duration::from_millis(
+            retry_wait_ms(attempt).max(0) as u64,
+        ));
         tokio::pin!(retry);
         loop {
             tokio::select! {
@@ -627,7 +754,7 @@ async fn connect_with_retry(
                 },
             }
         }
-        wait = (wait * 2).min(Duration::from_secs(15));
+        attempt += 1;
     }
 }
 
@@ -715,11 +842,13 @@ async fn serve(
         player: player_rx,
         data_dir: data_dir.clone(),
         events: events.clone(),
-        preload_gate: Semaphore::new(1),
-        length_gate: Semaphore::new(LENGTHS_AT_ONCE),
-        meta_gate: Semaphore::new(META_AT_ONCE),
-        download_gate: Semaphore::new(DOWNLOADS_AT_ONCE),
-        cover_gate: Semaphore::new(COVERS_AT_ONCE),
+        // Gate sizes come from the routing table (kind codes: Preload 2,
+        // Length 7, SongMeta 8, Download 9, Cover 3).
+        preload_gate: Semaphore::new(gate_code(2).max(0) as usize),
+        length_gate: Semaphore::new(gate_code(7).max(0) as usize),
+        meta_gate: Semaphore::new(gate_code(8).max(0) as usize),
+        download_gate: Semaphore::new(gate_code(9).max(0) as usize),
+        cover_gate: Semaphore::new(gate_code(3).max(0) as usize),
     });
 
     // Search, pages, covers and lyrics work from here. The player script (a download on a first
@@ -747,66 +876,404 @@ async fn serve(
     let mut play_task: Option<tokio::task::AbortHandle> = None;
     while let Some(command) = commands.recv().await {
         let net = net.clone();
-        match command {
-            Command::Search(query) => {
+        // The routing table classifies the command (Goose under the feature,
+        // Rust otherwise); this match only runs it. The fallback arm spawns
+        // every kind independently, so a misrouted search/play would merely
+        // not replace its predecessor — the tables are pinned equal by the
+        // tests and the Goose harness, so that arm is unreachable in
+        // practice. Covers must not queue behind a search or a resolve, so
+        // each still gets its own task, as do pages beside covers/lyrics.
+        match (dispatch_code(command.kind()), command) {
+            (0, Command::Search(query)) => {
                 if let Some(old) = search_task.take() {
                     old.abort();
                 }
                 search_task =
                     Some(tokio::spawn(async move { net.search(query).await }).abort_handle());
             }
-            Command::Play(video_id) => {
+            (1, Command::Play(video_id)) => {
                 if let Some(old) = play_task.take() {
                     old.abort();
                 }
                 play_task =
                     Some(tokio::spawn(async move { net.play(video_id).await }).abort_handle());
             }
-            Command::Preload(video_id) => {
-                tokio::spawn(async move { net.preload(video_id).await });
-            }
-            // Covers must not queue behind a search or a resolve, so each gets its own task.
-            Command::Cover(url) => {
-                tokio::spawn(async move { net.cover(url).await });
-            }
-            Command::Lyrics(query) => {
-                tokio::spawn(async move { net.lyrics(query).await });
-            }
-            // Pages are fetched alongside whatever else is happening, like covers and lyrics.
-            Command::Artist(id) => {
-                tokio::spawn(async move {
-                    let result = net
-                        .tube
-                        .artist_page(&id)
-                        .await
-                        .map_err(|error| error.to_string());
-                    let _ = net.events.send(Event::Artist { id, result });
-                });
-            }
-            Command::Album(id) => {
-                tokio::spawn(async move {
-                    let result = net
-                        .tube
-                        .album_page(&id)
-                        .await
-                        .map_err(|error| error.to_string());
-                    let _ = net.events.send(Event::Album { id, result });
-                });
-            }
-            Command::Length(video_id) => {
-                tokio::spawn(async move { net.length(video_id).await });
-            }
-            Command::SongMeta(song) => {
-                tokio::spawn(async move { net.song_meta(song).await });
-            }
-            Command::KeepCover(url) => {
-                tokio::spawn(async move { net.keep_cover(url).await });
-            }
-            Command::Download(job) => {
-                tokio::spawn(async move { net.download(job).await });
-            }
-            Command::Shutdown => break,
+            (3, Command::Shutdown) => break,
+            (_, other) => match other {
+                Command::Search(query) => {
+                    tokio::spawn(async move { net.search(query).await });
+                }
+                Command::Play(video_id) => {
+                    tokio::spawn(async move { net.play(video_id).await });
+                }
+                Command::Preload(video_id) => {
+                    tokio::spawn(async move { net.preload(video_id).await });
+                }
+                Command::Cover(url) => {
+                    tokio::spawn(async move { net.cover(url).await });
+                }
+                Command::Lyrics(query) => {
+                    tokio::spawn(async move { net.lyrics(query).await });
+                }
+                Command::Artist(id) => {
+                    tokio::spawn(async move {
+                        let result = net
+                            .tube
+                            .artist_page(&id)
+                            .await
+                            .map_err(|error| error.to_string());
+                        let _ = net.events.send(Event::Artist { id, result });
+                    });
+                }
+                Command::Album(id) => {
+                    tokio::spawn(async move {
+                        let result = net
+                            .tube
+                            .album_page(&id)
+                            .await
+                            .map_err(|error| error.to_string());
+                        let _ = net.events.send(Event::Album { id, result });
+                    });
+                }
+                Command::Length(video_id) => {
+                    tokio::spawn(async move { net.length(video_id).await });
+                }
+                Command::SongMeta(song) => {
+                    tokio::spawn(async move { net.song_meta(song).await });
+                }
+                Command::KeepCover(url) => {
+                    tokio::spawn(async move { net.keep_cover(url).await });
+                }
+                Command::Download(job) => {
+                    tokio::spawn(async move { net.download(job).await });
+                }
+                Command::Shutdown => {}
+            },
         }
     }
     Ok(())
+}
+
+/// Goose-backed routing policy (feature `goose-backend`).
+///
+/// All exports are stateless scalars (plus the cover-URL byte rewrite), so
+/// calls are funnelled through one dedicated thread that owns
+/// `goose_init`; on transport failure the caller runs the pure-Rust table.
+/// Dynamic loading, not import-lib linking: every Goose DLL exports
+/// `goose_init`, and MSVC binds all modules' references to the first DLL
+/// defining it (see the other `*_ffi` modules).
+#[cfg(feature = "goose-backend")]
+mod goose_ffi {
+    use std::ffi::{c_char, c_int, CString};
+    use std::sync::mpsc::{channel, Sender};
+    use std::sync::OnceLock;
+    use std::thread;
+
+    type FnInit = unsafe extern "C" fn(c_int, *mut *mut c_char);
+    type FnKind = unsafe extern "C" fn(i64) -> i64;
+
+    /// Flat byte slice matching `native/build/v1backend.h` (`sl_u8`).
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct SlU8 {
+        data: *mut u8,
+        len: i64,
+    }
+
+    type FnCoverUrl = unsafe extern "C" fn(SlU8, SlU8) -> i64;
+
+    #[derive(Clone, Copy)]
+    struct Native {
+        init: FnInit,
+        v1be_refuse_event: FnKind,
+        v1be_dispatch: FnKind,
+        v1be_gate_limit: FnKind,
+        v1be_retry_wait_ms: FnKind,
+        v1be_cover_url: FnCoverUrl,
+    }
+
+    extern "system" {
+        fn LoadLibraryW(name: *const u16) -> *mut std::ffi::c_void;
+        fn GetProcAddress(
+            module: *mut std::ffi::c_void,
+            name: *const c_char,
+        ) -> *mut std::ffi::c_void;
+    }
+
+    static NATIVE: OnceLock<Native> = OnceLock::new();
+
+    fn load() -> Option<Native> {
+        unsafe {
+            let name: Vec<u16> = "v1backend.dll"
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let h = LoadLibraryW(name.as_ptr());
+            if h.is_null() {
+                return None;
+            }
+            macro_rules! sym {
+                ($name:literal, $t:ty) => {{
+                    let p = GetProcAddress(h, concat!($name, "\0").as_ptr() as *const c_char);
+                    if p.is_null() {
+                        return None;
+                    }
+                    std::mem::transmute::<*mut std::ffi::c_void, $t>(p)
+                }};
+            }
+            Some(Native {
+                init: sym!("goose_init", FnInit),
+                v1be_refuse_event: sym!("v1be_refuse_event", FnKind),
+                v1be_dispatch: sym!("v1be_dispatch", FnKind),
+                v1be_gate_limit: sym!("v1be_gate_limit", FnKind),
+                v1be_retry_wait_ms: sym!("v1be_retry_wait_ms", FnKind),
+                v1be_cover_url: sym!("v1be_cover_url", FnCoverUrl),
+            })
+        }
+    }
+
+    fn native() -> Native {
+        *NATIVE.get().expect("goose thread sets Native before serving jobs")
+    }
+
+    type Job = Box<dyn FnOnce() + Send>;
+    static TX: OnceLock<Sender<Job>> = OnceLock::new();
+
+    fn tx() -> Sender<Job> {
+        TX.get_or_init(|| {
+            let (tx, rx) = channel::<Job>();
+            thread::spawn(move || {
+                let Some(loaded) = load() else {
+                    return;
+                };
+                let _ = NATIVE.set(loaded);
+                let mut args: Vec<CString> =
+                    std::env::args().map(|a| CString::new(a).unwrap_or_default()).collect();
+                if args.is_empty() {
+                    args.push(CString::new("v1").expect("static program name"));
+                }
+                let mut ptrs: Vec<*mut c_char> =
+                    args.iter().map(|a| a.as_ptr() as *mut c_char).collect();
+                // Safety: args/ptrs outlive the call; Goose copies what
+                // it keeps. This thread is the only goose_init caller.
+                unsafe { (native().init)(ptrs.len() as c_int, ptrs.as_mut_ptr()) };
+                while let Ok(job) = rx.recv() {
+                    job();
+                }
+            });
+            tx
+        })
+        .clone()
+    }
+
+    fn scalar(
+        pick: fn(Native) -> FnKind,
+        kind: i64,
+    ) -> Option<i64> {
+        let (reply_tx, reply_rx) = channel();
+        tx().send(Box::new(move || {
+            // Safety: plain scalars, no pointers.
+            let _ = reply_tx.send(unsafe { (pick(native()))(kind) });
+        }))
+        .ok()?;
+        reply_rx.recv().ok()
+    }
+
+    pub fn refuse_event(kind: i64) -> Option<i64> {
+        scalar(|n| n.v1be_refuse_event, kind)
+    }
+
+    pub fn dispatch(kind: i64) -> Option<i64> {
+        scalar(|n| n.v1be_dispatch, kind)
+    }
+
+    pub fn gate_limit(kind: i64) -> Option<i64> {
+        scalar(|n| n.v1be_gate_limit, kind)
+    }
+
+    pub fn retry_wait_ms(attempt: i64) -> Option<i64> {
+        scalar(|n| n.v1be_retry_wait_ms, attempt)
+    }
+
+    pub fn cover_url(url: &str) -> Option<String> {
+        let (reply_tx, reply_rx) = channel();
+        let owned = url.as_bytes().to_vec();
+        tx().send(Box::new(move || {
+            // The rewrite never grows the URL by more than the suffix, so
+            // url.len() + 64 always fits; -1 from Goose means fall back.
+            let mut input = owned;
+            let mut out = vec![0u8; input.len() + 64];
+            let n = unsafe {
+                (native().v1be_cover_url)(
+                    SlU8 { data: input.as_mut_ptr(), len: input.len() as i64 },
+                    SlU8 { data: out.as_mut_ptr(), len: out.len() as i64 },
+                )
+            };
+            let _ = reply_tx.send(
+                (n >= 0 && (n as usize) <= out.len())
+                    .then(|| String::from_utf8(out[..n as usize].to_vec()).ok())
+                    .flatten(),
+            );
+            let _ = &mut input;
+        }))
+        .ok()?;
+        reply_rx.recv().ok().flatten()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn song() -> yt_client::SongHit {
+        yt_client::SongHit {
+            video_id: "vid".into(),
+            title: "Title".into(),
+            artists: vec!["Artist".into()],
+            album: None,
+            duration: None,
+            thumbnail: None,
+            artist_id: None,
+            album_id: None,
+            artist_ids: vec![],
+        }
+    }
+
+    fn query() -> Query {
+        Query {
+            video_id: "vid".into(),
+            title: "Title".into(),
+            artist: "Artist".into(),
+            album: None,
+            duration_secs: None,
+        }
+    }
+
+    fn job() -> Job {
+        Job {
+            video_id: "vid".into(),
+            title: "Title".into(),
+            artist: "Artist".into(),
+            album: None,
+        }
+    }
+
+    /// Refuse every command kind and check the exact event (or silence).
+    /// Runs against whichever routing table the crate was built with, so
+    /// both modes must answer identically.
+    #[test]
+    fn refusing_answers_every_kind_exactly_once_or_not_at_all() {
+        let (tx, rx) = mpsc::channel::<Event>();
+        let cases: Vec<(Command, Option<&str>)> = vec![
+            (Command::Search("q".into()), Some("searchfailed:q")),
+            (Command::Play("vid".into()), Some("playfailed:vid")),
+            (Command::Preload("vid".into()), None),
+            (Command::Cover("u".into()), Some("coverfailed:u")),
+            (Command::Lyrics(query()), Some("lyrics:vid")),
+            (Command::Artist("UCx".into()), Some("artist:UCx")),
+            (Command::Album("MPREb_x".into()), Some("album:MPREb_x")),
+            (Command::Length("vid".into()), Some("length:vid")),
+            (Command::SongMeta(song()), Some("songmeta:vid")),
+            (Command::Download(job()), Some("downloadfailed:vid")),
+            (Command::KeepCover("u".into()), None),
+            (Command::Shutdown, None),
+        ];
+        for (command, want) in cases {
+            refuse(command, &tx, "down");
+            let got = rx.try_recv().ok();
+            let label = got.as_ref().map(|event| match event {
+                Event::SearchFailed(q, m) => {
+                    assert_eq!(m, "down");
+                    format!("searchfailed:{q}")
+                }
+                Event::PlayFailed(id, m) => {
+                    assert_eq!(m, "down");
+                    format!("playfailed:{id}")
+                }
+                Event::CoverFailed(u) => format!("coverfailed:{u}"),
+                Event::Lyrics { video_id, lookup } => {
+                    assert!(matches!(lookup, Lookup::Unavailable(_)));
+                    format!("lyrics:{video_id}")
+                }
+                Event::Artist { id, result } => {
+                    assert!(result.is_err());
+                    format!("artist:{id}")
+                }
+                Event::Album { id, result } => {
+                    assert!(result.is_err());
+                    format!("album:{id}")
+                }
+                Event::Length { video_id, seconds } => {
+                    assert_eq!(*seconds, None);
+                    format!("length:{video_id}")
+                }
+                Event::SongMeta { video_id, hit } => {
+                    assert!(hit.is_none());
+                    format!("songmeta:{video_id}")
+                }
+                Event::DownloadFailed { video_id, message } => {
+                    assert_eq!(message, "down");
+                    format!("downloadfailed:{video_id}")
+                }
+                other => panic!("unexpected refusal event: {other:?}"),
+            });
+            assert_eq!(label.as_deref(), want);
+        }
+    }
+
+    #[test]
+    fn dispatch_table_matches_the_serve_loop() {
+        let want = [0, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3];
+        for (kind, code) in want.iter().enumerate() {
+            assert_eq!(dispatch_code(kind as i64), *code, "kind {kind}");
+        }
+        assert_eq!(dispatch_code(12), -1);
+        assert_eq!(dispatch_code(-1), -1);
+    }
+
+    #[test]
+    fn gate_table_matches_the_semaphores() {
+        assert_eq!(gate_code(2), PRELOAD_AT_ONCE as i64);
+        assert_eq!(gate_code(3), COVERS_AT_ONCE as i64);
+        assert_eq!(gate_code(7), LENGTHS_AT_ONCE as i64);
+        assert_eq!(gate_code(8), META_AT_ONCE as i64);
+        assert_eq!(gate_code(9), DOWNLOADS_AT_ONCE as i64);
+        for kind in [0, 1, 4, 5, 6, 10, 11] {
+            assert_eq!(gate_code(kind), -1, "kind {kind} is ungated");
+        }
+    }
+
+    #[test]
+    fn retry_waits_double_to_the_cap() {
+        let want = [1000, 2000, 4000, 8000, 15000, 15000, 15000];
+        for (attempt, ms) in want.iter().enumerate() {
+            assert_eq!(retry_wait_ms(attempt as i64), *ms, "attempt {attempt}");
+        }
+        assert_eq!(retry_wait_ms(100), 15000);
+    }
+
+    #[test]
+    fn cover_urls_rewrite_only_sized_google_hosts() {
+        assert_eq!(
+            cover_url("https://lh3.googleusercontent.com/a/XYZ=w64"),
+            "https://lh3.googleusercontent.com/a/XYZ=w256-h256-l90-rj"
+        );
+        assert_eq!(
+            cover_url("https://yt3.ggpht.com/abc=s48"),
+            "https://yt3.ggpht.com/abc=s48"
+        );
+        assert_eq!(
+            cover_url("https://example.com/pic=w64"),
+            "https://example.com/pic=w64"
+        );
+        assert_eq!(
+            cover_url("https://lh3.googleusercontent.com/a/XYZ"),
+            "https://lh3.googleusercontent.com/a/XYZ"
+        );
+        assert_eq!(
+            cover_url("https://lh3.googleusercontent.com/a/XYZ="),
+            "https://lh3.googleusercontent.com/a/XYZ="
+        );
+        assert_eq!(cover_url(""), "");
+    }
 }

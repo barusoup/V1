@@ -172,9 +172,10 @@ impl Prefs {
             writer: Some(Writer::start()),
             stored,
         };
-        prefs.stored.volume = prefs.stored.volume.clamp(0.0, 1.0);
-        prefs.stored.background_blur = prefs.stored.background_blur.clamp(0.0, 1.0);
-        prefs.stored.background_transparency = prefs.stored.background_transparency.clamp(0.0, 1.0);
+        prefs.stored.volume = clamp01(prefs.stored.volume);
+        prefs.stored.background_blur = clamp01(prefs.stored.background_blur);
+        prefs.stored.background_transparency =
+            clamp01(prefs.stored.background_transparency);
         prefs.stored.eq = normalise_eq(&prefs.stored.eq).to_vec();
         prefs
             .stored
@@ -198,8 +199,8 @@ impl Prefs {
 
     /// Remember a new volume. Repeated values, as a drag produces, do not touch the disk.
     pub fn set_volume(&mut self, volume: f32) {
-        let volume = volume.clamp(0.0, 1.0);
-        if (volume - self.stored.volume).abs() < 1e-4 {
+        let volume = clamp01(volume);
+        if !scalar01_changed(self.stored.volume, volume) {
             return;
         }
         self.stored.volume = volume;
@@ -238,8 +239,8 @@ impl Prefs {
     }
 
     pub fn set_background_blur(&mut self, blur: f32) {
-        let blur = blur.clamp(0.0, 1.0);
-        if (blur - self.stored.background_blur).abs() < 1e-4 {
+        let blur = clamp01(blur);
+        if !scalar01_changed(self.stored.background_blur, blur) {
             return;
         }
         self.stored.background_blur = blur;
@@ -252,8 +253,8 @@ impl Prefs {
     }
 
     pub fn set_background_transparency(&mut self, transparency: f32) {
-        let transparency = transparency.clamp(0.0, 1.0);
-        if (transparency - self.stored.background_transparency).abs() < 1e-4 {
+        let transparency = clamp01(transparency);
+        if !scalar01_changed(self.stored.background_transparency, transparency) {
             return;
         }
         self.stored.background_transparency = transparency;
@@ -319,8 +320,172 @@ impl Prefs {
     }
 }
 
+/// Goose-backed scalar helpers (feature `goose-prefs`).
+///
+/// The Goose DLL's exports may only be called from the thread that ran
+/// `goose_init`, so every call is funnelled through one dedicated
+/// thread that owns the runtime for the life of the process. If that
+/// thread ever dies, callers fall back to the plain Rust expressions,
+/// which stay the reference the Goose port is tested against.
+#[cfg(feature = "goose-prefs")]
+mod goose_ffi {
+    use std::ffi::{c_char, c_int, CString};
+    use std::sync::mpsc::{channel, Sender};
+    use std::sync::OnceLock;
+    use std::thread;
+
+    // Dynamic loading, not import-lib linking: every Goose DLL exports
+    // `goose_init`, and MSVC binds all modules' goose_init references
+    // to the first DLL defining it, leaving other runtimes
+    // uninitialized when several Goose DLLs share one binary.
+    type FnInit = unsafe extern "C" fn(c_int, *mut *mut c_char);
+
+    #[derive(Clone, Copy)]
+    struct Native {
+        init: FnInit,
+        v1_prefs_clamp01: unsafe extern "C" fn(f32) -> f32,
+        v1_prefs_normalise_eq_gain: unsafe extern "C" fn(f32) -> f32,
+        v1_prefs_scalar01_changed: unsafe extern "C" fn(f32, f32) -> i64,
+    }
+
+    extern "system" {
+        fn LoadLibraryW(name: *const u16) -> *mut std::ffi::c_void;
+        fn GetProcAddress(
+            module: *mut std::ffi::c_void,
+            name: *const c_char,
+        ) -> *mut std::ffi::c_void;
+    }
+
+    static NATIVE: OnceLock<Native> = OnceLock::new();
+
+    fn load() -> Option<Native> {
+        unsafe {
+            let name: Vec<u16> = "v1prefs.dll"
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let h = LoadLibraryW(name.as_ptr());
+            if h.is_null() {
+                return None;
+            }
+            macro_rules! sym {
+                ($name:literal, $t:ty) => {{
+                    let p = GetProcAddress(h, concat!($name, "\0").as_ptr() as *const c_char);
+                    if p.is_null() {
+                        return None;
+                    }
+                    std::mem::transmute::<*mut std::ffi::c_void, $t>(p)
+                }};
+            }
+            Some(Native {
+                init: sym!("goose_init", FnInit),
+                v1_prefs_clamp01: sym!("v1_prefs_clamp01", unsafe extern "C" fn(f32) -> f32),
+                v1_prefs_normalise_eq_gain: sym!(
+                    "v1_prefs_normalise_eq_gain",
+                    unsafe extern "C" fn(f32) -> f32
+                ),
+                v1_prefs_scalar01_changed: sym!(
+                    "v1_prefs_scalar01_changed",
+                    unsafe extern "C" fn(f32, f32) -> i64
+                ),
+            })
+        }
+    }
+
+    fn native() -> Native {
+        *NATIVE.get().expect("goose thread sets Native before serving jobs")
+    }
+
+    type Job = Box<dyn FnOnce() + Send>;
+    static TX: OnceLock<Sender<Job>> = OnceLock::new();
+
+    fn tx() -> Sender<Job> {
+        TX.get_or_init(|| {
+            let (tx, rx) = channel::<Job>();
+            thread::spawn(move || {
+                let Some(native) = load() else {
+                    return;
+                };
+                let _ = NATIVE.set(native);
+                let args: Vec<CString> = std::env::args()
+                    .map(|a| CString::new(a).unwrap_or_default())
+                    .collect();
+                let mut ptrs: Vec<*mut c_char> =
+                    args.iter().map(|a| a.as_ptr() as *mut c_char).collect();
+                // Safety: args/ptrs outlive the call; Goose copies what
+                // it keeps. This thread is the only goose_init caller.
+                unsafe { (native.init)(ptrs.len() as c_int, ptrs.as_mut_ptr()) };
+                while let Ok(job) = rx.recv() {
+                    job();
+                }
+            });
+            tx
+        })
+        .clone()
+    }
+
+    fn call<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+        let (reply_tx, reply_rx) = channel();
+        tx().send(Box::new(move || {
+            let _ = reply_tx.send(f());
+        }))
+        .ok()?;
+        reply_rx.recv().ok()
+    }
+
+    pub fn clamp01(x: f32) -> Option<f32> {
+        call(move || unsafe { (native().v1_prefs_clamp01)(x) })
+    }
+
+    pub fn scalar01_changed(old: f32, new: f32) -> Option<bool> {
+        call(move || unsafe { (native().v1_prefs_scalar01_changed)(old, new) != 0 })
+    }
+
+    pub fn normalise_eq(values: &[f32]) -> Option<[f32; 10]> {
+        let values: Vec<f32> = values.to_vec();
+        call(move || {
+            let mut gains = [0.0f32; 10];
+            for (slot, value) in gains.iter_mut().zip(values.iter()) {
+                // Safety: plain scalars, no pointers.
+                *slot = unsafe { (native().v1_prefs_normalise_eq_gain)(*value) };
+            }
+            gains
+        })
+    }
+}
+
+#[cfg(feature = "goose-prefs")]
+fn clamp01(x: f32) -> f32 {
+    goose_ffi::clamp01(x).unwrap_or_else(|| x.clamp(0.0, 1.0))
+}
+
+#[cfg(not(feature = "goose-prefs"))]
+fn clamp01(x: f32) -> f32 {
+    x.clamp(0.0, 1.0)
+}
+
+#[cfg(feature = "goose-prefs")]
+fn scalar01_changed(old: f32, new: f32) -> bool {
+    goose_ffi::scalar01_changed(old, new).unwrap_or_else(|| (new - old).abs() >= 1e-4)
+}
+
+#[cfg(not(feature = "goose-prefs"))]
+fn scalar01_changed(old: f32, new: f32) -> bool {
+    (new - old).abs() >= 1e-4
+}
+
 /// Ten gains in dB, clamped to the equalizer's range. A missing or short list is flat.
+#[cfg(feature = "goose-prefs")]
 fn normalise_eq(values: &[f32]) -> [f32; 10] {
+    goose_ffi::normalise_eq(values).unwrap_or_else(|| normalise_eq_rust(values))
+}
+
+#[cfg(not(feature = "goose-prefs"))]
+fn normalise_eq(values: &[f32]) -> [f32; 10] {
+    normalise_eq_rust(values)
+}
+
+fn normalise_eq_rust(values: &[f32]) -> [f32; 10] {
     let mut gains = [0.0; 10];
     for (slot, value) in gains.iter_mut().zip(values) {
         *slot = if value.is_finite() {

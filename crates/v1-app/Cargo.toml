@@ -13,6 +13,30 @@ path = "src/main.rs"
 [build-dependencies]
 winres = "0.1"
 
+[features]
+# Run backend pieces through Goose modules in native/backend (needs
+# the matching DLLs in native/build/, built by
+# native/build-backends.ps1; see build.rs). Off by default: the
+# pure-Rust implementations are the fallbacks and must stay
+# byte-identical. One feature per module:
+#   goose-background: frost/BC7 kernels (background.rs)
+#   goose-prefs:      scalar helpers (prefs.rs)
+#   goose-clock:      frame-clock step (clock.rs)
+#   goose-anim:       spring animation (anim.rs)
+#   goose-playlist:   queue state machine (playlist.rs)
+#   goose-library:    library/vault state (library.rs)
+#   goose-http:       cover GETs through the WinHTTP C sidecar (httpget.rs)
+#   goose-backend:    backend routing policy (backend.rs decisions)
+goose-background = []
+goose-prefs = []
+goose-clock = []
+goose-anim = []
+goose-playlist = []
+goose-library = []
+goose-process = ["dream-media/v1proc"]
+goose-http = []
+goose-backend = []
+
 [dependencies]
 dream = { path = "../../vendor/dream" }
 # Vendored to allow http(s) inputs in the protocol whitelist; see vendor/dream-media/README-v1.md.

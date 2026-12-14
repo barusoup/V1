@@ -69,12 +69,22 @@ pub fn parse(source: Source, xml: &str) -> Result<Option<Lyrics>, String> {
             (!text.is_empty()).then_some(TimedLine { time_ms, text })
         })
         .collect();
-    if !timed.is_empty() {
-        return Ok(Lyrics::synced(source, timed));
+#[allow(unused_mut)]
+    let mut lyrics = if !timed.is_empty() {
+        Lyrics::synced(source, timed)
+    } else {
+        // No timing anywhere: the words are still worth showing as plain text.
+        let plain: Vec<String> = lines.into_iter().map(|(_, text)| squash(&text)).collect();
+        Lyrics::plain(source, plain)
+    };
+    // Under `goose-lyrics`, swap the constructor's handle for one
+    // loaded from the raw XML; dropped again when Goose disagrees
+    // with this parse (see `Lyrics::attach_from_source`).
+    #[cfg(feature = "goose-lyrics")]
+    if let Some(lyrics) = lyrics.as_mut() {
+        lyrics.attach_from_source(xml.as_bytes(), true);
     }
-    // No timing anywhere: the words are still worth showing as plain text.
-    let plain: Vec<String> = lines.into_iter().map(|(_, text)| squash(&text)).collect();
-    Ok(Lyrics::plain(source, plain))
+    Ok(lyrics)
 }
 
 fn begin_of(element: &BytesStart) -> Option<u64> {
@@ -137,8 +147,9 @@ mod tests {
     const SAMPLE: &str = include_str!("../tests/fixtures/boidu_sample.ttml");
 
     fn synced(xml: &str) -> Vec<(u64, String)> {
-        match parse(Source::Boidu, xml).unwrap().expect("has text").body {
-            Body::Synced(lines) => lines.into_iter().map(|l| (l.time_ms, l.text)).collect(),
+        let parsed = parse(Source::Boidu, xml).unwrap().expect("has text");
+        match &parsed.body {
+            Body::Synced(lines) => lines.iter().map(|l| (l.time_ms, l.text.clone())).collect(),
             other => panic!("expected synced, got {other:?}"),
         }
     }
@@ -147,12 +158,12 @@ mod tests {
     fn reads_a_real_word_timed_document() {
         let lyrics = parse(Source::Boidu, SAMPLE).unwrap().unwrap();
         assert_eq!(lyrics.source, Source::Boidu);
-        let Body::Synced(lines) = lyrics.body else {
+        let Body::Synced(lines) = &lyrics.body else {
             panic!("the sample is word timed");
         };
         assert_eq!(
-            lines[0],
-            TimedLine {
+            &lines[0],
+            &TimedLine {
                 time_ms: 0,
                 text: "Is this the real life?".into()
             }

@@ -5247,3 +5247,122 @@ fn floating_popover_escapes_clip_restores_layer_and_dismisses() {
     let frame = u.end();
     assert!(frame.cmds.iter().any(|cmd| cmd.layer == LAYER_POPUP));
 }
+
+/// Redraws for other reasons between two deltas of a live precision gesture
+/// (the pointer moved) are not a release: the view tracks the fingers one to
+/// one and only coasts once the device goes quiet.
+#[test]
+fn scroll_momentum_waits_for_the_gesture_to_end() {
+    let mut u = ui();
+    let rect = Rect::new(0.0, 0.0, 100.0, 100.0);
+    scroll_tick(&mut u, "list", rect, 10_000.0, 0.0, 0.0);
+    let mut offset = 0.0;
+    for _ in 0..20 {
+        offset = scroll_tick_precise(&mut u, "list", rect, 10_000.0, -8.0, 0.004);
+        // A pointer-move frame mid-gesture.
+        let between = scroll_tick(&mut u, "list", rect, 10_000.0, 0.0, 0.003);
+        assert_eq!(between, offset, "no coasting while the gesture is live");
+    }
+    assert_eq!(
+        offset, 160.0,
+        "the view moved exactly as far as the fingers"
+    );
+    let mut coasted = offset;
+    for _ in 0..240 {
+        coasted = scroll_tick(&mut u, "list", rect, 10_000.0, 0.0, 1.0 / 60.0);
+    }
+    assert!(coasted > offset, "released, the gesture coasts: {coasted}");
+    assert!(!u.animating(), "and comes to rest");
+}
+
+/// Two `scroll_by` calls in quick succession add up: the second is relative
+/// to where the first glide is heading, not where the view is mid-glide.
+#[test]
+fn scroll_by_during_a_glide_accumulates() {
+    let mut u = ui();
+    let rect = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let dt = 1.0 / 60.0;
+    scroll_tick(&mut u, "list", rect, 10_000.0, 0.0, dt);
+    u.scroll_by("list", 300.0, ScrollBehavior::Smooth);
+    let mid = scroll_tick(&mut u, "list", rect, 10_000.0, 0.0, dt);
+    assert!(mid > 0.0 && mid < 300.0, "gliding: {mid}");
+    u.scroll_by("list", 300.0, ScrollBehavior::Smooth);
+    let mut offset = mid;
+    for _ in 0..120 {
+        offset = scroll_tick(&mut u, "list", rect, 10_000.0, 0.0, dt);
+    }
+    assert_eq!(offset, 600.0);
+}
+
+/// A measured scroll view learns its content height from what is drawn
+/// inside it, culled rows included, and scrolls exactly to the end.
+#[test]
+fn scroll_auto_measures_its_content() {
+    let mut u = ui();
+    let rect = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let tick = |u: &mut Ui, rows: usize, wheel: f32| -> (Rect, bool) {
+        u.begin(
+            UiInput {
+                mouse: rect.center(),
+                wheel,
+                dt: 0.0,
+                ..Default::default()
+            },
+            (800.0, 600.0),
+        );
+        let content = u.scroll_begin_auto("auto", rect);
+        for i in 0..rows {
+            let row = Rect::new(content.x, content.y + i as f32 * 25.0, 100.0, 20.0);
+            u.draw_list_mut().rect(row, Color::WHITE);
+        }
+        u.scroll_end();
+        let wants_frame = u.next_wake_in().is_some();
+        u.end();
+        (content, wants_frame)
+    };
+    let (first, wake) = tick(&mut u, 20, 0.0);
+    assert_eq!(first.h, 100.0, "unmeasured: the viewport");
+    assert!(wake, "a changed measurement asks for another frame");
+    let (second, wake) = tick(&mut u, 20, 0.0);
+    // 20 rows at 25 px pitch, the last ending at 19 * 25 + 20.
+    assert_eq!(second.h, 495.0);
+    assert!(!wake, "a settled measurement needs no frame");
+    let (_, _) = tick(&mut u, 20, -10_000.0);
+    let (at_end, _) = tick(&mut u, 20, 0.0);
+    assert_eq!(rect.y - at_end.y, 395.0, "scrolls exactly to the last row");
+    // Rows added later extend the range on the next frame.
+    tick(&mut u, 40, 0.0);
+    let (grown, _) = tick(&mut u, 40, 0.0);
+    assert_eq!(grown.h, 995.0);
+}
+
+/// Content moves in whole device pixels while the glide itself stays
+/// smooth: every frame of a notch glide at 1.25x lands on the grid, and the
+/// view still settles exactly on the notch.
+#[test]
+fn scroll_offset_moves_content_in_whole_device_pixels() {
+    let mut u = ui();
+    u.set_scale(1.25);
+    let rect = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let dt = 1.0 / 144.0;
+    scroll_tick(&mut u, "list", rect, 10_000.0, 0.0, dt);
+    let mut offset = scroll_tick(&mut u, "list", rect, 10_000.0, -37.0, dt);
+    let mut distinct = std::collections::BTreeSet::new();
+    for _ in 0..120 {
+        let device = offset * 1.25;
+        assert!(
+            (device - device.round()).abs() < 1e-3,
+            "off-grid offset {offset}"
+        );
+        distinct.insert(device.round() as i64);
+        offset = scroll_tick(&mut u, "list", rect, 10_000.0, 0.0, dt);
+    }
+    assert!(
+        distinct.len() > 5,
+        "the glide still moves through many pixels"
+    );
+    assert_eq!(
+        offset, 36.8,
+        "settles on the device pixel nearest the notch"
+    );
+}

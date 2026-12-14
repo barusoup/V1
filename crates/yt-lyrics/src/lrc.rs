@@ -54,7 +54,14 @@ pub fn parse(source: Source, text: &str) -> Option<Lyrics> {
             text,
         })
         .collect();
-    Lyrics::synced(source, lines)
+#[allow(unused_mut)]
+    let mut lyrics = Lyrics::synced(source, lines)?;
+    // Under `goose-lyrics`, swap the constructor's handle for one
+    // loaded from the raw text; dropped again when Goose disagrees
+    // with this parse (see `Lyrics::attach_from_source`).
+    #[cfg(feature = "goose-lyrics")]
+    lyrics.attach_from_source(text.as_bytes(), false);
+    Some(lyrics)
 }
 
 /// `mm:ss`, `mm:ss.x`, `mm:ss.xx` or `mm:ss.xxx` as milliseconds.
@@ -90,8 +97,9 @@ mod tests {
     use crate::model::Body;
 
     fn synced(text: &str) -> Vec<(u64, String)> {
-        match parse(Source::Lrclib, text).expect("has stamps").body {
-            Body::Synced(lines) => lines.into_iter().map(|l| (l.time_ms, l.text)).collect(),
+        let parsed = parse(Source::Lrclib, text).expect("has stamps");
+        match &parsed.body {
+            Body::Synced(lines) => lines.iter().map(|l| (l.time_ms, l.text.clone())).collect(),
             other => panic!("expected synced, got {other:?}"),
         }
     }

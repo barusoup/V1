@@ -5,6 +5,12 @@ edition.workspace = true
 publish.workspace = true
 license.workspace = true
 
+[features]
+# Serve Range parsing from the Goose module in native/backend/range
+# (needs native/build/v1range.dll; see build.rs). Off by default: the
+# pure-Rust parser below is the fallback and must stay equivalent.
+goose-range = []
+
 [dependencies]
 bytes.workspace = true
 futures-util.workspace = true

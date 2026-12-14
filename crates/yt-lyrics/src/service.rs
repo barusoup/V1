@@ -226,6 +226,8 @@ mod tests {
                 time_ms: 1,
                 text: "x".into(),
             }]),
+            #[cfg(feature = "goose-lyrics")]
+            goose: None,
         }
     }
 
@@ -233,6 +235,8 @@ mod tests {
         Lyrics {
             source,
             body: Body::Plain(vec!["x".into()]),
+            #[cfg(feature = "goose-lyrics")]
+            goose: None,
         }
     }
 

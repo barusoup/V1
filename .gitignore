@@ -1,5 +1,12 @@
+native/.tools/
+native/build/
+native/backend/**/*.dll
+native/backend/**/*.lib
+native/backend/**/*.exp
+native/backend/**/*.exe
 target/
 dist/
 /shot.png
 /out.png
 build/
+/*.obj

@@ -5,6 +5,13 @@ edition.workspace = true
 publish.workspace = true
 license.workspace = true
 
+[features]
+# Choose the audio format through the Goose module in native/backend/pick
+# (needs native/build/v1pick.dll; see build.rs). Off by default: the
+# pure-Rust implementation in pick.rs is the fallback and must stay
+# equivalent.
+goose-pick = []
+
 [dependencies]
 yt-client = { path = "../yt-client" }
 yt-js = { path = "../yt-js" }

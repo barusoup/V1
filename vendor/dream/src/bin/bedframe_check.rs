@@ -524,7 +524,9 @@ fn build_gallery_frame(ui: &mut Ui, scale: f32, logical: (f32, f32), light: bool
                     .w_px(296.0)
                     .fill_h()
                     .key("gal_panel"),
-                Paint::surface(&theme),
+                // Explicit hairline: the stock surface is borderless, and
+                // this panel's edge is the hairline-width probe below.
+                Paint::surface(&theme).border(1.0, theme.border),
                 |ui| {
                     ui.add(Text::new("Controls").role(TypeRole::Heading));
                     ui.row(Style::row().gap(8.0).h_px(28.0).key("gal_row1"), |ui| {
@@ -767,6 +769,9 @@ fn build_circle_frame(ui: &mut Ui, scale: f32, screen: (f32, f32)) -> UiFrame {
     ui.set_scale(scale);
     ui.begin(UiInput::default(), screen);
     let (width, height) = screen;
+    // The probes sit at fractional centres on purpose: they measure the
+    // shader's analytic coverage, so they opt out of pixel snapping.
+    ui.draw_list_mut().set_pixel_snap(false);
     ui.draw_list_mut()
         .round_rect(Rect::new(0.0, 0.0, width, height), 0.0, Color::BLACK);
     for &(cx, cy, r) in CIRCLE_PROBES {
@@ -1594,12 +1599,20 @@ impl Check {
             "a UI frame must never pay a blocking submission"
         );
         let unicode_extra = step.extra == Some(Extra::Unicode);
-        // CJK/emoji shape through the native (CoreText) text path, which
-        // resolves system script faces; off macOS no role faces exist and
-        // clusters are hidden by design (never boxes) — so the expected
-        // result differs per platform.
-        let unicode_native = unicode_extra && cfg!(target_os = "macos");
-        let unicode_hidden = unicode_extra && !cfg!(target_os = "macos");
+        // Emoji: on macOS they shape through the native (CoreText) path. Off
+        // macOS the portable path resolves the system emoji face lazily
+        // (Windows `seguiemj.ttf`), so emoji draw coloured when that file
+        // exists. CJK has no off-macOS face and stays hidden (never boxes).
+        // Without the emoji file, the whole string hides as before.
+        let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let emoji_face_present = !cfg!(target_os = "macos")
+            && std::path::Path::new(&system_root)
+                .join("Fonts")
+                .join("seguiemj.ttf")
+                .exists();
+        let unicode_native = unicode_extra && (cfg!(target_os = "macos") || emoji_face_present);
+        // Only reached with no emoji face: the CJK and emoji clusters hide.
+        let unicode_hidden = unicode_extra && !cfg!(target_os = "macos") && !emoji_face_present;
         let (pixels, width, height) = renderer.capture_rgba8();
         let dir = std::path::Path::new("target/bedframe-check");
         let path = dir.join(format!("{}.png", step.name));
@@ -2296,16 +2309,10 @@ fn check_texture_objects_are_shared(ctx: &Arc<GpuContext>) {
 
 impl ApplicationHandler for Check {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        let mut attrs = Window::default_attributes()
+        let attrs = Window::default_attributes()
             .with_title("bedframe check")
             .with_visible(false)
             .with_inner_size(PhysicalSize::new(WIDTH, HEIGHT));
-        #[cfg(target_os = "linux")]
-        {
-            attrs = attrs
-                .with_min_inner_size(PhysicalSize::new(WIDTH, HEIGHT))
-                .with_max_inner_size(PhysicalSize::new(WIDTH, HEIGHT));
-        }
         let window = Arc::new(
             event_loop
                 .create_window(attrs)
