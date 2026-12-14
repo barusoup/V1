@@ -16,7 +16,6 @@ mod backend;
 mod background;
 mod clock;
 mod gpu;
-mod httpget;
 mod icons;
 mod identity;
 mod instance;
@@ -164,6 +163,9 @@ struct Host {
     /// The collection being read from disk on its own thread, while the window and the GPU start.
     /// Taken (and joined) before the first frame.
     library_task: Option<std::thread::JoinHandle<library::Library>>,
+    /// The UI's fonts, read from disk on their own thread while the GPU comes up. Taken (and
+    /// joined) when the UI is built, right after the renderer.
+    fonts_task: Option<std::thread::JoinHandle<Fonts>>,
     /// The window opens hidden and is shown once its first frame has been drawn, so the user never
     /// sees an empty window while the interface warms up. False in `--shot`, which has its own idea
     /// of when the window shows.
@@ -413,7 +415,12 @@ impl ApplicationHandler<UserEvent> for Host {
             eprintln!("ui gpu allocations {:.1} MB", ui as f64 / (1024.0 * 1024.0));
         }
         self.renderer = Some(renderer);
-        self.ui = Some(Ui::new(ui_fonts(), AtlasConfig::default()));
+        let fonts = self
+            .fonts_task
+            .take()
+            .and_then(|task| task.join().ok())
+            .unwrap_or_else(ui_fonts);
+        self.ui = Some(Ui::new(fonts, AtlasConfig::default()));
         boot_mark("fonts and ui ready");
         self.window = Some(window);
         // Know the refresh rate before the first frame, so startup motion is paced correctly.
@@ -1414,6 +1421,12 @@ fn main() {
     let library_task = std::thread::Builder::new()
         .name("v1-library".to_owned())
         .spawn(|| library::Library::open(data_dir()));
+    // The fonts are parsed beside the GPU coming up too. If no thread can be had, `resumed` loads
+    // them itself.
+    let fonts_task = std::thread::Builder::new()
+        .name("v1-fonts".to_owned())
+        .spawn(ui_fonts)
+        .ok();
     let mut state = ui::State::new(data_dir());
     let library_task = match library_task {
         Ok(task) => Some(task),
@@ -1441,6 +1454,7 @@ fn main() {
         ui: None,
         state,
         library_task,
+        fonts_task,
         reveal: false,
         keys: KeyFeed::default(),
         pending: UiInput::default(),

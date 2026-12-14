@@ -5,14 +5,6 @@ edition.workspace = true
 publish.workspace = true
 license.workspace = true
 
-[features]
-# Use the vendored C QuickJS wrapper (native/csidecar/v1js.c) instead of
-# rquickjs. Off by default; the rquickjs engine path stays the fallback.
-# rquickjs stays an unconditional dependency on purpose: making it optional
-# would change feature resolution for downstream crates, and the code paths
-# are already cfg-gated in engine.rs, so the default build is unchanged.
-v1js = []
-
 [dependencies]
 reqwest.workspace = true
 rquickjs = "0.9"

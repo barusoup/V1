@@ -283,7 +283,7 @@ async fn lrclib_search_takes_the_cut_nearest_our_length() {
     let Lookup::Found(lyrics) = lookup else {
         panic!("{lookup:?}")
     };
-    let Body::Synced(lines) = &lyrics.body else {
+    let Body::Synced(lines) = lyrics.body else {
         panic!("expected synced")
     };
     assert_eq!(lines[0].text, "the right cut");

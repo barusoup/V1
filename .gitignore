@@ -1,9 +1,5 @@
-native/.tools/
-native/build/
-native/backend/**/*.dll
-native/backend/**/*.lib
-native/backend/**/*.exp
-native/backend/**/*.exe
+# Local leftovers of the retired Goose experiment (toolchain, builds).
+/native/
 target/
 dist/
 /shot.png
