@@ -282,12 +282,6 @@ pub struct Now {
     pub norm: f32,
     /// The player has been paused for good, so the pause is not repeated every frame.
     pub held: bool,
-    /// The equalizer badge should be showing. It is latched: a level crossing above the on threshold
-    /// sets it, and only a sustained quiet spell clears it, so a volume change or a quiet passage
-    /// cannot make the badge flicker.
-    audible: bool,
-    /// When the output first fell below the off threshold while `audible` was set.
-    quiet_since: Option<Instant>,
 }
 
 /// The factor that brings a track to YouTube's reference loudness. A positive `loudness_db` means
@@ -304,41 +298,9 @@ fn normalisation(loudness_db: Option<f64>) -> f32 {
 /// avoid a click.
 const FADE_SECS: f32 = 0.15;
 
-/// The equalizer badge over a playing song's cover: it comes on once the output rises above the
-/// first level, and only goes away after the output has stayed below the second for a while. The
-/// gap and the hold are what keep a volume change, or a quiet passage in the music, from blinking
-/// the badge in and out.
-const BADGE_ON_LEVEL: f32 = 0.02;
-const BADGE_OFF_LEVEL: f32 = 0.004;
-const BADGE_QUIET_HOLD: Duration = Duration::from_millis(800);
-
-/// Move the equalizer badge's latch for one frame. Returns whether it is showing.
-///
-/// It comes on the first time the output is clearly audible and goes off only after a sustained
-/// quiet spell (below the lower threshold for the hold), so the badge cannot be blinked by the
-/// meter's release, a volume drag, or the gaps between songs in an album.
-fn advance_badge(
-    audible: bool,
-    quiet_since: &mut Option<Instant>,
-    levels: [f32; 3],
-    now: Instant,
-) -> bool {
-    if levels.iter().any(|level| *level > BADGE_ON_LEVEL) {
-        *quiet_since = None;
-        return true;
-    }
-    if !audible {
-        return false;
-    }
-    let quiet = *quiet_since.get_or_insert(now);
-    if now.duration_since(quiet) >= BADGE_QUIET_HOLD
-        && levels.iter().all(|level| *level < BADGE_OFF_LEVEL)
-    {
-        *quiet_since = None;
-        return false;
-    }
-    true
-}
+/// How many album pages an artist radio fetches at once. Their tracks are added as each page
+/// arrives while the songs already known play, so a large discography starts at once.
+const RADIO_ALBUM_CONCURRENCY: usize = 6;
 
 /// How many upcoming songs are resolved ahead of time, so skipping to them starts at once.
 const PRELOAD_AHEAD: usize = 3;
@@ -386,6 +348,8 @@ enum Action {
     ToggleLyrics,
     /// Step the loop button: off, the queue, this song, off.
     CycleRepeat,
+    /// Turn shuffle on or off: a random queue song plays next instead of the queue head.
+    ToggleShuffle,
     Mute,
     Window(WindowRequest),
     /// Open an artist's or album's page.
@@ -394,6 +358,8 @@ enum Action {
     PageBack,
     /// Play a track from the page on screen.
     PlayDetail(usize),
+    /// Start this artist's radio, or pause/resume it when it is already playing.
+    ToggleRadio(String),
     /// Play the search's top result, when it is a song.
     PlayTop,
     /// Save a song, or unsave it if it is saved.
@@ -445,6 +411,8 @@ enum Action {
     ConfirmDialog(Option<ConfirmDialog>),
     /// Turn local downloads on or off. Off deletes what is already here.
     SetDownloads(bool),
+    /// Show the audio visualizer on every page, or only on the lyrics page.
+    ToggleGlobalVisualizer(bool),
     /// Install the ready update and restart the app.
     InstallUpdate,
     /// The equalizer's ten band gains, in dB.
@@ -704,8 +672,8 @@ struct TrackView {
     loading: bool,
     /// Low, mid and high band levels of the sound being output, 0 to 1.
     levels: [f32; 3],
-    /// Whether the equalizer badge over this song's cover is showing. Latched with hysteresis, so
-    /// a quiet moment (or a volume change) does not flicker it in and out (see [`Now::audible`]).
+    /// Whether the equalizer badge over this song's cover is showing. It shows for the whole time
+    /// the song is playing (not paused), so a quiet passage or a volume change cannot hide it.
     audible: bool,
 }
 
@@ -829,6 +797,7 @@ struct Settings {
     theme_background: Option<String>,
     theme_background_blur: f32,
     theme_background_transparency: f32,
+    theme_global_visualizer: bool,
     /// Floating in-app colour picker popup, when open.
     color_picker: Option<ColorPickerState>,
     /// Which confirmation dialog is showing, if any.
@@ -861,6 +830,7 @@ impl Default for Settings {
             theme_background: None,
             theme_background_blur: crate::prefs::DEFAULT_BLUR,
             theme_background_transparency: crate::prefs::DEFAULT_TRANSPARENCY,
+            theme_global_visualizer: false,
             color_picker: None,
             confirm_dialog: None,
         }
@@ -1289,9 +1259,14 @@ impl State {
                     }
                 }
                 Event::Album { id, result } => {
+                    // A radio that is waiting on this album takes its tracks as soon as they arrive.
+                    let radio_album = self.playlist.radio_album_finished(&id);
                     // A saved album stored without its tracks (pages once came back empty) is
                     // filled in, and its songs saved, once a full page arrives.
                     if let Ok(page) = &result {
+                        if radio_album {
+                            self.playlist.radio_add_tracks(&page.tracks);
+                        }
                         self.learn(&page.tracks);
                         let stored_empty = self
                             .library
@@ -1364,6 +1339,7 @@ impl State {
             self.lengths_at = Instant::now();
             self.fill_lengths();
         }
+        self.pump_radio();
         self.preload_upcoming();
         while let Ok(opened) = self.opened_rx.try_recv() {
             self.finish_start(opened);
@@ -1391,18 +1367,51 @@ impl State {
         ready.notify_one();
     }
 
+    /// Keep an active radio fed: request its album pages a few at a time, and start the next song
+    /// when the player is idle while more of the discography is still on its way.
+    fn pump_radio(&mut self) {
+        if self.playlist.radio.is_none() {
+            return;
+        }
+        while self.playlist.radio_in_flight() < RADIO_ALBUM_CONCURRENCY {
+            let Some(id) = self.playlist.radio_next_album_request() else {
+                break;
+            };
+            let _ = self.backend.commands.send(Command::Album(id));
+        }
+        if self.now.is_none() && !self.playlist.is_loading() {
+            if let Some(hit) = self.playlist.next() {
+                self.send_play(hit);
+            } else if self.playlist.radio_exhausted() {
+                self.playlist.end_radio();
+                self.status.clear();
+            } else if let Some(radio) = &self.playlist.radio {
+                self.status = format!("Tuning {} radio…", radio.name);
+            }
+        }
+    }
+
     /// Resolve the next few songs in the queue, one request each, so skipping to them starts
     /// without the wait. Only the queue's head is looked at, so a song is asked for once and the
-    /// list never grows past what is about to play.
+    /// list never grows past what is about to play. A radio's pre-picked next song is asked for
+    /// too, so it is ready when the current song ends.
     fn preload_upcoming(&mut self) {
-        for index in 0..PRELOAD_AHEAD.min(self.playlist.queue.len()) {
-            let video_id = &self.playlist.queue[index].video_id;
+        let mut ids: Vec<String> = self
+            .playlist
+            .queue
+            .iter()
+            .take(PRELOAD_AHEAD)
+            .map(|hit| hit.video_id.clone())
+            .collect();
+        if let Some(hit) = self.playlist.radio_upcoming() {
+            ids.push(hit.video_id.clone());
+        }
+        for video_id in ids {
             // Asked about once. (This runs every frame, so the common case, a song already dealt
             // with, must cost a lookup and nothing more.)
-            if self.preloaded.contains(video_id) {
+            if self.preloaded.contains(&video_id) {
                 continue;
             }
-            let video_id = video_id.clone();
             self.preloaded.insert(video_id.clone());
             // A saved song plays from its file, so there is nothing to resolve ahead of time.
             if self.library.local(&video_id).is_some() {
@@ -1571,12 +1580,6 @@ impl State {
                 track.held = true;
             }
             track.paused = !track.want_playing;
-            // Latch the equalizer badge: on as soon as the output is clearly audible, off only
-            // after it has been quiet for a while. A slider drag changes the gain in steps and the
-            // meters follow with their own ballistics; a plain threshold would cross both ways
-            // between frames and blink the badge.
-            let levels = track.player.levels();
-            track.audible = advance_badge(track.audible, &mut track.quiet_since, levels, now);
         }
         if let Some(message) = failed {
             self.status = message;
@@ -1596,8 +1599,12 @@ impl State {
                 self.now = None;
                 let next = match self.playlist.finished() {
                     Some(hit) => Some(hit),
-                    // Loop the queue: start the songs of this run again from the first.
-                    None if self.repeat == Repeat::Queue && !self.cycle.is_empty() => {
+                    // Loop the queue: start the songs of this run again from the first. An artist
+                    // radio ends once every song has played once, so it never loops this way.
+                    None if self.playlist.radio.is_none()
+                        && self.repeat == Repeat::Queue
+                        && !self.cycle.is_empty() =>
+                    {
                         let cycle = self.cycle.clone();
                         self.playlist.play_from(&cycle, 0)
                     }
@@ -1605,7 +1612,15 @@ impl State {
                 };
                 match next {
                     Some(hit) => self.send_play(hit),
-                    None => self.status.clear(),
+                    None => {
+                        if let Some(radio) = &self.playlist.radio {
+                            // The discography is still arriving: the next album page starts the
+                            // radio again as soon as it lands (see `pump_radio`).
+                            self.status = format!("Tuning {} radio…", radio.name);
+                        } else {
+                            self.status.clear();
+                        }
+                    }
                 }
             }
         }
@@ -2111,7 +2126,7 @@ impl State {
                 paused: track.paused,
                 loading: false,
                 levels: track.player.levels(),
-                audible: track.audible,
+                audible: !track.paused,
             }),
             None => self.demo_track.clone(),
         }
@@ -2163,6 +2178,47 @@ impl State {
         self.cycle.clear();
         let hit = self.playlist.play_one(hit);
         self.send_play(hit);
+    }
+
+    /// Start an artist's radio, or pause/resume it when it is already this artist's radio. Radio
+    /// replaces the queue with the artist's top songs and every album on their page, each played
+    /// once in random order; album pages that are not cached are fetched a few at a time and their
+    /// tracks join the radio as they arrive, so even a huge discography starts immediately.
+    fn toggle_radio(&mut self, artist_id: &str) {
+        if self.playlist.radio_is_for(artist_id) {
+            self.toggle_playback();
+            return;
+        }
+        let page = match self.artists.get(artist_id) {
+            Some(Loaded::Ready(page)) => page.clone(),
+            _ => return,
+        };
+        let mut tracks = page.songs;
+        let mut album_ids = Vec::new();
+        let mut seen_albums = HashSet::new();
+        for shelf in &page.shelves {
+            for card in &shelf.albums {
+                if !seen_albums.insert(card.browse_id.clone()) {
+                    continue;
+                }
+                if let Some(Loaded::Ready(album)) = self.albums.get(&card.browse_id) {
+                    tracks.extend(album.tracks.iter().cloned());
+                } else {
+                    album_ids.push(card.browse_id.clone());
+                }
+            }
+        }
+        if tracks.is_empty() && album_ids.is_empty() {
+            return;
+        }
+        self.cycle.clear();
+        if let Some(hit) = self
+            .playlist
+            .start_radio(page.browse_id, page.name, tracks, album_ids)
+        {
+            self.send_play(hit);
+        }
+        self.pump_radio();
     }
 
     /// A press on the song that is already up: pause or resume it, rather than starting it over.
@@ -2294,7 +2350,11 @@ impl State {
                     return;
                 };
                 self.scrub = None;
-                if !self.cycle.iter().any(|song| song.video_id == hit.video_id) {
+                // Radio runs once through the discography and ends; it is not part of the queue
+                // loop's cycle.
+                if self.playlist.radio.is_none()
+                    && !self.cycle.iter().any(|song| song.video_id == hit.video_id)
+                {
                     self.cycle.push(hit.clone());
                 }
                 // `/player` usually gives the length; when it does not, the list's or a fetched one
@@ -2344,8 +2404,6 @@ impl State {
                     gain: 0.0,
                     norm: normalisation(ready.loudness_db),
                     held: false,
-                    audible: false,
-                    quiet_since: None,
                     player,
                 });
             }
@@ -2633,6 +2691,7 @@ impl State {
                     self.send_play(hit);
                 }
             }
+            Action::ToggleRadio(id) => self.toggle_radio(&id),
             Action::PlayTop => self.play_top(),
             Action::SaveSong(hit) => {
                 let now = Instant::now();
@@ -2752,6 +2811,7 @@ impl State {
                     self.settings.theme_background = theme.background;
                     self.settings.theme_background_blur = theme.background_blur;
                     self.settings.theme_background_transparency = theme.background_transparency;
+                    self.settings.theme_global_visualizer = theme.global_visualizer;
                     self.background_editor_generation =
                         self.background_editor_generation.wrapping_add(1);
                     self.settings.creator_open = true;
@@ -2794,6 +2854,7 @@ impl State {
                     background: self.settings.theme_background.clone(),
                     background_blur: self.settings.theme_background_blur,
                     background_transparency: self.settings.theme_background_transparency,
+                    global_visualizer: self.settings.theme_global_visualizer,
                 };
                 if let Some(old) = editing.as_deref() {
                     if let Some(slot) = self.themes.iter_mut().find(|t| t.name == old) {
@@ -2898,6 +2959,9 @@ impl State {
                 }
                 self.settings.confirm_dialog = None;
             }
+            Action::ToggleGlobalVisualizer(enabled) => {
+                self.prefs.set_global_visualizer(enabled);
+            }
             Action::InstallUpdate => {
                 if self.update.available && !self.update.install_requested {
                     self.update.install_requested = true;
@@ -2916,6 +2980,7 @@ impl State {
             Action::ToggleSidebar => self.sidebar_open = !self.sidebar_open,
             Action::ToggleLyrics => self.set_lyrics_open(!self.lyrics_open),
             Action::CycleRepeat => self.repeat = self.repeat.next(),
+            Action::ToggleShuffle => self.playlist.shuffle = !self.playlist.shuffle,
             Action::Mute => {
                 if self.volume > 0.0 {
                     self.volume_before_mute = Some(self.volume);
@@ -2998,9 +3063,8 @@ fn clock(seconds: f32) -> String {
 mod tests {
     use super::clock;
     use super::{
-        advance_badge, background_prep_failure_updates_global_error,
-        background_theme_target_is_current, bars_shown, BackgroundPrepTarget, BADGE_QUIET_HOLD,
-        BAR_LINGER, SEARCH_CLOSE_RATE, SEARCH_OPEN_RATE,
+        background_prep_failure_updates_global_error, background_theme_target_is_current,
+        bars_shown, BackgroundPrepTarget, BAR_LINGER, SEARCH_CLOSE_RATE, SEARCH_OPEN_RATE,
     };
 
     #[test]
@@ -3102,43 +3166,6 @@ mod tests {
         // Two seconds after the last scroll it is gone, and nothing is left moving.
         assert_eq!(alpha, 0.0, "it never faded out");
         assert!(!anims.moving(), "the host should be free to park");
-    }
-
-    /// The badge over a playing cover must not blink while the volume slider moves the meters
-    /// across the threshold. It latches on, tolerates short dips, and only clears after a pause.
-    #[test]
-    fn the_cover_equalizer_badge_latches_through_a_volume_change() {
-        let start = Instant::now();
-        let mut quiet = None;
-        // Silence before playback: no badge.
-        assert!(!advance_badge(false, &mut quiet, [0.0; 3], start));
-        // The first clearly audible block turns it on.
-        assert!(advance_badge(false, &mut quiet, [0.09, 0.2, 0.1], start));
-        // Meter readings dipping under the on-level for a few frames do not blink it.
-        for frame in 0..12 {
-            assert!(advance_badge(
-                true,
-                &mut quiet,
-                [0.018, 0.012, 0.015],
-                start + Duration::from_millis(16 * frame)
-            ));
-        }
-        // Nor does a drag whose readings cross the on-level back and forth.
-        for (frame, level) in [0.021, 0.019, 0.03, 0.012, 0.025, 0.01]
-            .into_iter()
-            .enumerate()
-        {
-            let now = start + Duration::from_millis(300 + 16 * frame as u64);
-            assert!(advance_badge(true, &mut quiet, [level; 3], now));
-        }
-        // A long quiet spell clears it.
-        let quiet_at = start + Duration::from_secs(1);
-        let after = quiet_at + BADGE_QUIET_HOLD + Duration::from_millis(1);
-        assert!(
-            advance_badge(true, &mut quiet, [0.001; 3], quiet_at),
-            "the hold starts now"
-        );
-        assert!(!advance_badge(true, &mut quiet, [0.001; 3], after));
     }
 
     /// The search bar's reveal is a spring, so how quick it feels is entirely its two rates. These
@@ -3736,7 +3763,7 @@ pub fn build(
             .lyrics
             .as_ref()
             .is_some_and(|view| since(now, view.arrived) < 1.5);
-    let visualizing = state.lyrics_open && state.spectrum_live;
+    let visualizing = state.spectrum_live;
     // A song or detail page that is loading keeps the spinner turning.
     let loading = spinner_active;
     state.animating = anims.moving()
@@ -4116,6 +4143,17 @@ fn page(
     actions: &mut Vec<Action>,
 ) {
     cx.clip(main);
+
+    // The audio visualizer sits behind the page: normal strength on the lyrics page, and fainter
+    // behind every other page when the global visualizer is on for the active theme.
+    let viz_mode = if state.lyrics_open {
+        VisualizerMode::Lyrics
+    } else if effective_global_visualizer(&state.prefs, &state.themes) {
+        VisualizerMode::Global
+    } else {
+        VisualizerMode::Hidden
+    };
+    lyric_visualizer(cx, state, track, main, viz_mode);
 
     if state.lyrics_open {
         let blocked = cx.blocked;
@@ -4540,6 +4578,22 @@ const VISUALIZER_FILL: f32 = 0.5;
 /// always read first.
 const VISUALIZER_QUIET: f32 = 0.06;
 const VISUALIZER_LOUD: f32 = 0.17;
+/// How much further the global visualizer is mixed into the background, and how much its opacity
+/// is scaled down, so pages stay easy to read over it.
+const VISUALIZER_GLOBAL_TINT: f32 = 0.42;
+const VISUALIZER_GLOBAL_ALPHA: f32 = 0.55;
+/// Gaussian blur radius of the global visualizer bars, in logical pixels. The lyrics page keeps
+/// sharp bars; the global variant swaps them for blurred silhouettes so they sit quietly behind
+/// other pages without a sharp core or a halo.
+const VISUALIZER_GLOBAL_BLUR: f32 = 8.0;
+
+/// Where the page visualizer is allowed to show.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VisualizerMode {
+    Hidden,
+    Lyrics,
+    Global,
+}
 /// Below this band level the output counts as silent. The meter's floor is -55 dB, so this is about
 /// -54 dB; it is the line between audible and not.
 const VISUALIZER_AUDIBLE: f32 = 0.02;
@@ -4589,13 +4643,30 @@ fn wrap_lyric_lines(cx: &mut Cx, text: &str, size: f32, max_w: f32) -> String {
 /// mirrored about the centre. Loud bands are
 /// a step brighter than quiet ones. It fades in with the sound and out with it (silence, zero volume,
 /// mute, or paused), and the bars settle rather than vanish.
-fn lyric_visualizer(cx: &mut Cx, state: &mut State, track: Option<&TrackView>, main: Rect) {
+fn lyric_visualizer(
+    cx: &mut Cx,
+    state: &mut State,
+    track: Option<&TrackView>,
+    main: Rect,
+    mode: VisualizerMode,
+) {
     let dt = cx.anims.dt();
     let levels = track.map_or([0.0; 3], |t| t.levels);
     let loudest = levels.iter().copied().fold(0.0_f32, f32::max);
     let paused = track.is_some_and(|t| t.paused);
     let muted = state.volume_before_mute.is_some();
     let audible = track.is_some_and(|t| !t.paused) && (muted || loudest > VISUALIZER_AUDIBLE);
+    let visible = mode != VisualizerMode::Hidden;
+
+    // Off means gone at once: no fade and no bars settling down. A later turn-on fades in fresh.
+    if !visible {
+        state.spectrum.decay(dt);
+        state.spectrum_live = false;
+        cx.anims.snap("lyric_visualizer", 0, 0.0);
+        cx.anims.snap("lyric_visualizer_global", 0, 0.0);
+        cx.anims.snap("lyric_visualizer_quiet", 0, 0.0);
+        return;
+    }
 
     // Feed the analyser: the real output when there is one, a still shape for `--shot`.
     let rate = state
@@ -4638,10 +4709,25 @@ fn lyric_visualizer(cx: &mut Cx, state: &mut State, track: Option<&TrackView>, m
         theme::VisualizerColor::Accent => Some(theme::accent()),
         theme::VisualizerColor::Custom(c) => Some(c),
     };
+    // Ease between the lyrics and global looks, so the tint and opacity fade smoothly when the
+    // page changes instead of snapping.
+    let global = cx.anims.toggle(
+        "lyric_visualizer_global",
+        0,
+        mode == VisualizerMode::Global,
+        rate::PANEL,
+    );
+    let tint_more = VISUALIZER_GLOBAL_TINT * global;
+    let global_alpha = 1.0 + (VISUALIZER_GLOBAL_ALPHA - 1.0) * global;
+    let effective_tint = tint.max(tint_more);
     let bar_colour = |level: f32, edge: f32| -> Color {
         if let Some(c) = viz_color {
-            let lit = mix(mix(c, Color::WHITE, 0.14 * level), theme::bg(), tint);
-            let alpha = ((0.42 + 0.46 * level) * edge * show * 255.0)
+            let lit = mix(
+                mix(c, Color::WHITE, 0.14 * level),
+                theme::bg(),
+                effective_tint,
+            );
+            let alpha = ((0.42 + 0.46 * level) * edge * show * global_alpha * 255.0)
                 .round()
                 .clamp(0.0, 255.0) as u8;
             Color::rgba(lit.r, lit.g, lit.b, alpha)
@@ -4650,26 +4736,54 @@ fn lyric_visualizer(cx: &mut Cx, state: &mut State, track: Option<&TrackView>, m
             mix(
                 theme::bg(),
                 theme::fg(),
-                amount * edge * show * (1.0 - tint),
+                amount * edge * show * global_alpha * (1.0 - effective_tint),
             )
         }
     };
 
     let draw = cx.draw();
-    for side in [-1.0_f32, 1.0] {
-        for band in 0..bands {
-            let level = state.spectrum.levels()[band];
-            // Band 0 sits either side of the centre line; higher bands step outward.
-            let centre = main.x + main.w * 0.5 + side * slot * (band as f32 + 0.5);
-            let x = (centre - bar_w * 0.5).round();
+    // The global variant draws each bar as a Gaussian-blurred silhouette instead of a sharp shape.
+    // There is no crisp bar on top, so it reads as a soft bar, not a glow or glare, and it fades in
+    // with the same spring that changes the tint.
+    if global > 0.002 {
+        let blur = VISUALIZER_GLOBAL_BLUR * global;
+        for side in [-1.0_f32, 1.0] {
+            for band in 0..bands {
+                let level = state.spectrum.levels()[band];
+                let centre = main.x + main.w * 0.5 + side * slot * (band as f32 + 0.5);
+                let x = (centre - bar_w * 0.5).round();
+                let h = (max_h * level).max(bar_w).round();
+                let reach = band as f32 / (bands - 1) as f32;
+                let edge = 1.0 - 0.55 * ease_out(((reach - 0.55) / 0.45).max(0.0)).powi(2);
+                let colour = fade(bar_colour(level, edge), global);
+                draw.box_shadow(
+                    Rect::new(x, base - h, bar_w, h),
+                    radius,
+                    (0.0, 0.0),
+                    blur,
+                    0.0,
+                    colour,
+                );
+            }
+        }
+    }
+    let crisp = 1.0 - global;
+    if crisp > 0.002 {
+        for side in [-1.0_f32, 1.0] {
+            for band in 0..bands {
+                let level = state.spectrum.levels()[band];
+                // Band 0 sits either side of the centre line; higher bands step outward.
+                let centre = main.x + main.w * 0.5 + side * slot * (band as f32 + 0.5);
+                let x = (centre - bar_w * 0.5).round();
 
-            // Never shorter than a dot, so a quiet band still holds its place in the row.
-            let h = (max_h * level).max(bar_w).round();
-            // The outer bands dim toward the page edges, so the row has no hard ends.
-            let reach = band as f32 / (bands - 1) as f32;
-            let edge = 1.0 - 0.55 * ease_out(((reach - 0.55) / 0.45).max(0.0)).powi(2);
-            let colour = bar_colour(level, edge);
-            draw.round_rect(Rect::new(x, base - h, bar_w, h), radius, colour);
+                // Never shorter than a dot, so a quiet band still holds its place in the row.
+                let h = (max_h * level).max(bar_w).round();
+                // The outer bands dim toward the page edges, so the row has no hard ends.
+                let reach = band as f32 / (bands - 1) as f32;
+                let edge = 1.0 - 0.55 * ease_out(((reach - 0.55) / 0.45).max(0.0)).powi(2);
+                let colour = fade(bar_colour(level, edge), crisp);
+                draw.round_rect(Rect::new(x, base - h, bar_w, h), radius, colour);
+            }
         }
     }
 }
@@ -4696,9 +4810,6 @@ fn lyrics_page(
     now: Instant,
     actions: &mut Vec<Action>,
 ) {
-    // Behind everything else on the page: the visualizer and its tint go down first.
-    lyric_visualizer(cx, state, track, main);
-
     let shown = state
         .lyrics
         .as_ref()
@@ -4900,15 +5011,11 @@ fn lyrics_synced(
         let text_h = slots[i] * zoom;
         let hit_top = slot_top + (slots[i] - text_h) * 0.5;
         let hit_rect = Rect::new(x + (width - text_w) * 0.5, hit_top, text_w, text_h);
-        let edge_fade = if is_active {
-            1.0
-        } else {
-            let view_mid = view.y + view.h * 0.5;
-            let line_mid = slot_top + slots[i] * 0.5;
-            let fade_radius = (view.h * 0.32).max(1.0);
-            let dist = ((line_mid - view_mid).abs() / fade_radius).clamp(0.0, 1.0);
-            1.0 - dist * dist
-        };
+        let view_mid = view.y + view.h * 0.5;
+        let line_mid = slot_top + slots[i] * 0.5;
+        let fade_radius = (view.h * 0.32).max(1.0);
+        let dist = ((line_mid - view_mid).abs() / fade_radius).clamp(0.0, 1.0);
+        let edge_fade = 1.0 - dist * dist;
         let in_view = view.contains(cx.pointer.pos) && cx.pointer.pos.1 >= theme::TOP_H;
         let over = edge_fade > 0.0 && in_view && cx.over_clickable(hit_rect);
         let hv = cx.anims.toggle(
@@ -5848,7 +5955,17 @@ fn detail_page(
     match detail {
         Detail::Artist(id) => match state.artists.get(id) {
             Some(Loaded::Ready(page)) => {
-                artist_page(cx, track, page, &state.lengths, &scroll_id, view, actions)
+                let radio_active = state.playlist.radio_is_for(id);
+                artist_page(
+                    cx,
+                    track,
+                    page,
+                    &state.lengths,
+                    radio_active,
+                    &scroll_id,
+                    view,
+                    actions,
+                )
             }
             Some(Loaded::Failed(message)) => failed_page(cx, main, message),
             Some(Loaded::Loading) | None => loading_page(cx, main),
@@ -5900,6 +6017,7 @@ fn artist_page(
     track: Option<&TrackView>,
     page: &ArtistPage,
     lengths: &HashMap<String, String>,
+    radio_active: bool,
     scroll_id: &str,
     view: Rect,
     actions: &mut Vec<Action>,
@@ -5943,13 +6061,50 @@ fn artist_page(
         Align::Left,
     );
 
+    let pointer_in_view = cx.pointer_in(view);
+    let has_radio =
+        !page.songs.is_empty() || page.shelves.iter().any(|shelf| !shelf.albums.is_empty());
+    let action_y = picture.y + PICTURE - 20.0;
+
+    // Radio: the artist's whole discography, shuffled. It uses the bar's play disc, colours and
+    // glyphs: the radio glyph when this artist's radio is not playing, then play/pause while it is
+    // (with the spinner while its song loads).
+    let radio_center = (name_x + 20.0, action_y);
+    let radio_rect = Rect::new(radio_center.0 - 20.0, radio_center.1 - 20.0, 40.0, 40.0);
+    let radio_loading = radio_active && track.is_none_or(|track| track.loading);
+    let radio_hover =
+        has_radio && !radio_loading && pointer_in_view && cx.over_clickable(radio_rect);
+    let radio_hv = cx
+        .anims
+        .spring(
+            "radio_hover",
+            0,
+            if radio_hover { 1.0 } else { 0.0 },
+            rate::SNAP,
+        )
+        .clamp(0.0, 1.0);
+    // Like the bar's play disc, the disc is lit whenever the button is available.
+    let radio_live = cx.anims.toggle("radio_on", 0, has_radio, rate::QUICK);
+    let (radio_disc, radio_ink) = disc_colours(radio_live, radio_hv);
+    cx.draw().round_rect(radio_rect, 20.0, radio_disc);
+    if radio_loading {
+        draw_spinner(cx, radio_center, SPINNER_RADIUS, radio_ink);
+    } else if radio_active {
+        if track.is_some_and(|track| !track.paused) {
+            cx.icon(Icon::Pause, radio_center, 22.0, radio_ink);
+        } else {
+            cx.icon(Icon::Play, radio_center, 22.0, radio_ink);
+        }
+    } else {
+        cx.icon(Icon::Radio, radio_center, 22.0, radio_ink);
+    }
+    if has_radio && !radio_loading && pointer_in_view && cx.clicked(radio_rect) {
+        actions.push(Action::ToggleRadio(page.browse_id.clone()));
+    }
+
     // Saving the artist keeps their page on this device (there is no audio to download).
     let saved = cx.saved.artists.contains(&page.browse_id);
-    let button = (
-        name_x + SAVE_ARTIST_R,
-        picture.y + PICTURE - SAVE_ARTIST_R - 2.0,
-    );
-    let pointer_in_view = cx.pointer_in(view);
+    let button = (name_x + 40.0 + 12.0 + SAVE_ARTIST_R, action_y);
     if save_button(
         cx,
         hash(&page.browse_id) ^ SALT_HEAD,
@@ -6255,9 +6410,9 @@ fn cover_overlay(
     a: f32,
     hv: f32,
 ) {
-    // The visualizer exists only while sound is audibly coming out; otherwise the cover shows
-    // no dim and no bars, as if it were not playing at all. `audible` is latched by `State::tick`,
-    // so this is not re-decided from a momentary meter reading here.
+    // The visualizer shows for the whole time the song is playing (not paused); the meters draw
+    // silence as short bars, so a quiet passage does not hide the badge or its tint. `audible` is
+    // set from the playing state, not re-decided from a momentary meter reading here.
     let paused = track.is_none_or(|track| track.paused);
     let levels = track.map_or([0.0; 3], |track| track.levels);
     let audible = playing && !paused && track.is_some_and(|track| track.audible);
@@ -6723,6 +6878,19 @@ fn draw_spinner(cx: &mut Cx, center: (f32, f32), radius: f32, color: Color) {
         .ring_arc(rect, radius, SPINNER_THICKNESS, angle, SPINNER_SWEEP, color);
 }
 
+/// Colours shared by round transport discs: the bar's play button and an artist's radio button.
+/// `live` lights the disc in the accent colour when it is available; hover lifts an idle disc
+/// toward the text colour and eases a live one toward grey.
+fn disc_colours(live: f32, hover: f32) -> (Color, Color) {
+    let disc = mix(theme::panel(), theme::accent(), 0.22 + 0.78 * live);
+    let idle_hover = mix(disc, theme::fg(), hover * 0.24);
+    let live_hover = mix(disc, theme::muted(), hover * 0.2);
+    (
+        mix(idle_hover, live_hover, live),
+        mix(theme::muted(), theme::on_accent(), live),
+    )
+}
+
 fn draw_bar(
     cx: &mut Cx,
     state: &mut State,
@@ -6863,8 +7031,8 @@ fn draw_bar(
     ) {
         actions.push(Action::Back);
     }
-    // Next is only live when something is queued.
-    let has_next = !state.playlist.queue.is_empty();
+    // Next is live while the queue, or an artist radio, has another song.
+    let has_next = state.playlist.has_next();
     if icon_button(
         cx,
         2,
@@ -6889,17 +7057,11 @@ fn draw_bar(
     let live = cx.anims.toggle("play_on", 0, has, rate::QUICK);
     let visual = Rect::new(c.0 - 20.0, c.1 - 20.0, 40.0, 40.0);
     // Opaque throughout: the disc's brightness and the glyph's colour carry the state, never alpha.
-    // Hover changes the colour in both states, in opposite directions so each stays visible: an idle
-    // disc (dark panel tone) lifts toward white, a live one (already white) eases toward grey.
-    let disc = mix(theme::panel(), theme::accent(), 0.22 + 0.78 * live);
-    let idle_hover = mix(disc, theme::fg(), hover_t * 0.24);
-    let live_hover = mix(disc, theme::muted(), hover_t * 0.2);
-    cx.draw()
-        .round_rect(visual, 20.0, mix(idle_hover, live_hover, live));
+    let (disc, ink) = disc_colours(live, hover_t);
+    cx.draw().round_rect(visual, 20.0, disc);
     // Play and pause swap by scale: the outgoing glyph shrinks to nothing while the incoming one
     // grows from nothing with a slight spring overshoot. Both are opaque, so they never blend.
     let showing_pause = playable && !paused;
-    let ink = mix(theme::muted(), theme::on_accent(), live);
     // Glyph and spinner swap with no motion in either direction: the spinner appears and goes at
     // once. Play and pause still swap by scale, but only when neither is a spinner.
     let glyph_targets = [
@@ -7016,6 +7178,9 @@ fn draw_bar(
     // centre, behind it, so it slides out from there.
     let reveal = (open * 2.0).min(1.0);
     let alpha = reveal * reveal * (3.0 - 2.0 * reveal);
+    // The row's icons fade on the exact complement of the slider's opacity, so each icon is fully
+    // gone at the moment the slider is fully visible and returns in step as the slider fades away.
+    let icons_alpha = 1.0 - alpha;
     let slide = (1.0 - open) * (icon_c.0 - slider_right);
 
     let level = state.volume;
@@ -7053,20 +7218,20 @@ fn draw_bar(
     } else {
         theme::faint()
     };
-    // Skip drawing it altogether while the slider is visible. Recolouring it toward the panel
-    // leaves a visible glyph over a custom background because the bar is translucent there.
-    if alpha <= 0.002 {
-        cx.icon(Icon::Mic, mic_c, 22.0, mic_colour);
+    // Fade with the slider. Recolouring it toward the panel would leave a visible glyph over a
+    // custom background because the bar is translucent there, so opacity is used instead.
+    if icons_alpha > 0.002 {
+        cx.icon(Icon::Mic, mic_c, 22.0, fade(mic_colour, icons_alpha));
     }
     if mic_active && cx.clicked(mic_hit) {
         actions.push(Action::ToggleLyrics);
     }
 
-    // ---- Save: the current song, just left of the loop button. It fades with that button under the
-    // volume slider, and cannot be pressed while the slider is showing.
+    // ---- Save: the current song, always the leftmost button of the row. It fades with the rest
+    // of the row under the volume slider, and cannot be pressed while the slider is showing.
     if let Some(hit) = track.and_then(|track| track.hit.as_ref()) {
         let saved = cx.saved.songs.contains(&hit.video_id);
-        let at = (mic_c.0 - 88.0, icon_c.1);
+        let at = (mic_c.0 - 132.0, icon_c.1);
         if save_button(
             cx,
             hash(&hit.video_id) ^ SALT_BAR,
@@ -7075,7 +7240,7 @@ fn draw_bar(
             saved,
             alpha <= 0.002,
             1.0,
-            1.0 - alpha,
+            icons_alpha,
         ) {
             actions.push(Action::SaveSong(hit.clone()));
         }
@@ -7097,16 +7262,44 @@ fn draw_bar(
     } else {
         theme::faint()
     };
-    if alpha <= 0.002 {
+    if icons_alpha > 0.002 {
         let glyph = if state.repeat == Repeat::One {
             Icon::Repeat1
         } else {
             Icon::Repeat
         };
-        cx.icon(glyph, loop_c, 22.0, loop_colour);
+        cx.icon(glyph, loop_c, 22.0, fade(loop_colour, icons_alpha));
     }
     if loop_active && cx.clicked(loop_hit) {
         actions.push(Action::CycleRepeat);
+    }
+
+    // ---- Shuffle: between the save and loop buttons, with the same fade under the volume slider.
+    // It changes which queued song plays next, not the queue's order, and is lit while it is on.
+    let shuffle_c = (mic_c.0 - 88.0, icon_c.1);
+    let shuffle_hit = Rect::new(shuffle_c.0 - 20.0, shuffle_c.1 - 20.0, 40.0, 40.0);
+    let shuffle_enabled = has;
+    let shuffle_active = shuffle_enabled && alpha <= 0.002;
+    let shuffle_hover = shuffle_active && cx.over_clickable(shuffle_hit);
+    let shuffle_hv = cx.anims.toggle("shuffle_hv", 0, shuffle_hover, rate::SNAP);
+    let shuffle_lit = cx
+        .anims
+        .toggle("shuffle_lit", 0, state.playlist.shuffle, rate::QUICK);
+    let shuffle_colour = if shuffle_enabled {
+        mix(theme::muted(), theme::fg(), shuffle_hv.max(shuffle_lit))
+    } else {
+        theme::faint()
+    };
+    if icons_alpha > 0.002 {
+        cx.icon(
+            Icon::Shuffle,
+            shuffle_c,
+            22.0,
+            fade(shuffle_colour, icons_alpha),
+        );
+    }
+    if shuffle_active && cx.clicked(shuffle_hit) {
+        actions.push(Action::ToggleShuffle);
     }
 
     // Bare glyph: no wash and no size change; hovering only warms its colour.
@@ -7203,12 +7396,13 @@ const THEME_PREVIEW_CAP: usize = 8;
 
 fn theme_creator_box_height(width: f32, has_tbg: bool) -> f32 {
     // Wide layout places Interface and Lyrics groups side-by-side (3 rows each) + theme background row;
-    // narrow layout stacks them (6 rows) + theme background row.
+    // narrow layout stacks them (6 rows) + theme background row. Both end with the per-theme
+    // global visualizer row.
     let frost_h = if has_tbg { 72.0 } else { 0.0 };
     if width >= 600.0 {
-        16.0 + 34.0 + 16.0 + 22.0 + 3.0 * 44.0 + 44.0 + frost_h + 12.0
+        16.0 + 34.0 + 16.0 + 22.0 + 3.0 * 44.0 + 44.0 + frost_h + 44.0 + 12.0
     } else {
-        16.0 + 34.0 + 16.0 + (22.0 + 3.0 * 44.0) * 2.0 + 14.0 + 44.0 + frost_h + 12.0
+        16.0 + 34.0 + 16.0 + (22.0 + 3.0 * 44.0) * 2.0 + 14.0 + 44.0 + frost_h + 44.0 + 12.0
     }
 }
 
@@ -7303,7 +7497,7 @@ fn settings_page(cx: &mut Cx, state: &mut State, view: Rect, actions: &mut Vec<A
             y += 30.0;
             cx.text_fit(
                 Rect::new(left, y, width, 18.0),
-                "Supports image and video (loops). Overrides theme backgrounds when on.",
+                "Image or video (loops) background.",
                 13.0,
                 theme::muted(),
                 Align::Left,
@@ -7443,6 +7637,31 @@ fn settings_page(cx: &mut Cx, state: &mut State, view: Rect, actions: &mut Vec<A
                 );
             }
             y += card_h + 28.0;
+
+            // ---- Global Audio Visualizer.
+            let viz_enabled = state.prefs.global_visualizer();
+            section_heading(
+                cx,
+                Rect::new(left, y, width - 64.0, 30.0),
+                "Global Audio Visualizer",
+            );
+            if switch(
+                cx,
+                2,
+                Rect::new(left + width - 46.0, y + 3.0, 46.0, 24.0),
+                viz_enabled,
+            ) {
+                actions.push(Action::ToggleGlobalVisualizer(!viz_enabled));
+            }
+            y += 30.0;
+            cx.text_fit(
+                Rect::new(left, y, width, 18.0),
+                "Shows the audio visualizer everywhere in the app.",
+                13.0,
+                theme::muted(),
+                Align::Left,
+            );
+            y += 24.0 + 24.0;
 
             // ---- Themes.
             section_heading(cx, Rect::new(left, y, width - 124.0, 30.0), "Themes");
@@ -7746,7 +7965,7 @@ fn settings_page(cx: &mut Cx, state: &mut State, view: Rect, actions: &mut Vec<A
             y += 28.0;
             cx.text_fit(
                 Rect::new(left, y, width - 64.0, 18.0),
-                "Download songs in collections locally. Turning this off deletes local copies.",
+                "Toggle whether the app locally stores songs from Collections. Disabling deletes existing downloads.",
                 13.0,
                 theme::muted(),
                 Align::Left,
@@ -7794,7 +8013,7 @@ fn settings_height(state: &State, width: f32) -> f32 {
                 + show_all_h
                 + creator_h
                 + 32.0;
-            bg_h + themes_h
+            bg_h + 78.0 + themes_h
         }
         SettingsTab::Audio => 36.0 + 38.0 + 162.0 + 36.0,
         SettingsTab::General => 28.0 + 48.0,
@@ -8050,6 +8269,7 @@ fn draw_theme_builder(
         state.settings.lyrics_outline = Color::rgb(0x00, 0x00, 0x00);
         state.settings.visualizer_mode = VisualizerColorRec::AlbumArt;
         state.settings.visualizer_color = Color::rgb(0xec, 0xec, 0xec);
+        state.settings.theme_global_visualizer = false;
         state.settings.color_picker = None;
     }
 
@@ -8353,6 +8573,33 @@ fn draw_theme_builder(
             theme::muted(),
             Align::Right,
         );
+    }
+
+    // ---- Per-theme Global Audio Visualizer row.
+    let frost_h = if has_tbg { 72.0 } else { 0.0 };
+    let gv_y = bg_y + 44.0 + frost_h;
+    let gv_row = Rect::new(cx0, gv_y, cw, 36.0);
+    cx.draw().round_rect(gv_row, 9.0, theme::raised());
+    cx.text(
+        Rect::new(
+            gv_row.x + 12.0,
+            gv_row.y,
+            (gv_row.w - 70.0).max(60.0),
+            gv_row.h,
+        ),
+        "Global Visualizer",
+        12.5,
+        theme::muted(),
+        Align::Left,
+    );
+    let gv_on = state.settings.theme_global_visualizer;
+    if switch(
+        cx,
+        3,
+        Rect::new(gv_row.x + gv_row.w - 58.0, gv_row.y + 6.0, 46.0, 24.0),
+        gv_on,
+    ) {
+        state.settings.theme_global_visualizer = !gv_on;
     }
 }
 
@@ -8913,6 +9160,18 @@ fn theme_palette(active: Option<&str>, themes: &[ThemeRec]) -> theme::Palette {
         }
         None => theme::Palette::default(),
     }
+}
+
+/// Whether the audio visualizer shows behind every page. The global switch overrides theme
+/// settings when on; when off, the active theme decides (and Default has it off).
+fn effective_global_visualizer(prefs: &Prefs, themes: &[ThemeRec]) -> bool {
+    if prefs.global_visualizer() {
+        return true;
+    }
+    prefs
+        .active_theme()
+        .and_then(|name| themes.iter().find(|t| t.name == name))
+        .is_some_and(|t| t.global_visualizer)
 }
 
 fn effective_background_path(prefs: &Prefs, themes: &[ThemeRec]) -> Option<std::path::PathBuf> {

@@ -1602,9 +1602,12 @@ impl DrawList {
         // still a whole device pixel, and landing on one keeps the raster
         // crisp where a logical snap would blur it.
         let scale = self.scale;
+        // Snap the baseline, not each glyph's top edge: glyph tops have different
+        // fractional offsets, so snapping them separately would misalign letters.
+        let baseline_y = ((origin.1 + glyph.y - glyph.glyph.y_offset) * scale).round() / scale;
         let rect = Rect::new(
             ((origin.0 + glyph.x) * scale).round() / scale,
-            ((origin.1 + glyph.y) * scale).round() / scale,
+            baseline_y + glyph.glyph.y_offset,
             glyph.glyph.width,
             glyph.glyph.height,
         );
@@ -1699,7 +1702,11 @@ impl DrawList {
                 continue;
             }
             let x = ((origin.0 + glyph.x * inv) * scale).round() / scale;
-            let y = ((origin.1 + glyph.y * inv) * scale).round() / scale;
+            // Snap the baseline, not each glyph's top edge: glyph tops have different
+            // fractional offsets, so snapping them separately would misalign letters.
+            let baseline_y =
+                ((origin.1 + (glyph.y - glyph.glyph.y_offset) * inv) * scale).round() / scale;
+            let y = baseline_y + glyph.glyph.y_offset * inv;
             let rect = Rect::new(x, y, gw, gh);
             if self.culled(rect) {
                 continue;

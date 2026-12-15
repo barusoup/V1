@@ -24,6 +24,7 @@ yt-proxy = { path = "../yt-proxy" }
 yt-js = { path = "../yt-js" }
 yt-lyrics = { path = "../yt-lyrics" }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+rand.workspace = true
 reqwest.workspace = true
 tokio.workspace = true
 tracing.workspace = true

@@ -53,12 +53,14 @@ pub enum Icon {
     Reset,
     Repeat,
     Repeat1,
+    Shuffle,
+    Radio,
 }
 
 impl Icon {
     /// Every icon, for the tests that check each one parses and rasterizes.
     #[cfg(test)]
-    pub const ALL: [Icon; 36] = [
+    pub const ALL: [Icon; 38] = [
         Icon::House,
         Icon::Book,
         Icon::Disc,
@@ -95,6 +97,8 @@ impl Icon {
         Icon::Reset,
         Icon::Repeat,
         Icon::Repeat1,
+        Icon::Shuffle,
+        Icon::Radio,
     ];
 
     fn svg(self) -> &'static str {
@@ -143,6 +147,8 @@ impl Icon {
             Icon::Reset => include_str!("../assets/icons/rotate-ccw.svg"),
             Icon::Repeat => include_str!("../assets/icons/repeat.svg"),
             Icon::Repeat1 => include_str!("../assets/icons/repeat-1.svg"),
+            Icon::Shuffle => include_str!("../assets/icons/shuffle.svg"),
+            Icon::Radio => include_str!("../assets/icons/radio.svg"),
         }
     }
 
@@ -150,7 +156,11 @@ impl Icon {
     fn filled(self) -> bool {
         matches!(
             self,
-            Icon::Play | Icon::Pause | Icon::SkipBack | Icon::SkipForward | Icon::StarFilled
+            Icon::Play
+                | Icon::Pause
+                | Icon::SkipBack
+                | Icon::SkipForward
+                | Icon::StarFilled
         )
     }
 

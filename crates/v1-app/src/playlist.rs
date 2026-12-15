@@ -18,8 +18,9 @@
 //!   when a back takes over, so nothing is lost by pressing buttons quickly.
 //! - A song that fails to load is dropped without being filed, because it never played.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 
+use rand::Rng;
 use yt_client::SongHit;
 
 /// Songs kept in the history. Older ones fall off the front.
@@ -33,6 +34,79 @@ pub enum Direction {
     Back,
 }
 
+/// An artist radio run: every song in the artist's discography, picked at random, once each.
+///
+/// The screen fetches the album pages in the background and feeds their tracks in as they arrive,
+/// so a large discography starts playing at once and fills in while the first songs play. Only a
+/// set of song ids is kept to drop duplicates; the pool holds each song once, and picking the next
+/// one is a swap-remove, so a big discography costs no ordering work up front.
+#[derive(Debug, Default)]
+pub struct Radio {
+    pub artist_id: String,
+    pub name: String,
+    /// Album pages not asked for yet.
+    albums_to_request: VecDeque<String>,
+    /// Album pages asked for and not answered yet.
+    albums_pending: HashSet<String>,
+    /// Songs found but not played yet.
+    pool: Vec<SongHit>,
+    /// Every song id seen in this run, so a track on several albums is only played once.
+    seen: HashSet<String>,
+    /// The next song, picked and set aside so its stream can be resolved before it plays.
+    upcoming: Option<SongHit>,
+}
+
+impl Radio {
+    fn pick(&mut self) -> Option<SongHit> {
+        let len = self.pool.len();
+        if len == 0 {
+            return None;
+        }
+        let index = rand::thread_rng().gen_range(0..len);
+        Some(self.pool.swap_remove(index))
+    }
+
+    fn add(&mut self, hits: impl IntoIterator<Item = SongHit>) -> usize {
+        let mut added = 0;
+        for hit in hits {
+            if self.seen.insert(hit.video_id.clone()) {
+                self.pool.push(hit);
+                added += 1;
+            }
+        }
+        added
+    }
+
+    /// True while any album page for this run is still to ask for or still on its way.
+    pub fn is_fetching(&self) -> bool {
+        !self.albums_to_request.is_empty() || !self.albums_pending.is_empty()
+    }
+
+    pub fn in_flight(&self) -> usize {
+        self.albums_pending.len()
+    }
+
+    fn next_album_request(&mut self) -> Option<String> {
+        let id = self.albums_to_request.pop_front()?;
+        self.albums_pending.insert(id.clone());
+        Some(id)
+    }
+
+    fn album_finished(&mut self, id: &str) -> bool {
+        self.albums_pending.remove(id)
+    }
+
+    pub fn upcoming(&self) -> Option<&SongHit> {
+        self.upcoming.as_ref()
+    }
+
+    /// Whether the radio has another song ready to play now.
+    pub fn has_next(&self) -> bool {
+        self.upcoming.is_some() || !self.pool.is_empty()
+    }
+
+}
+
 #[derive(Debug, Default)]
 pub struct Playlist {
     /// Up next, in order.
@@ -43,6 +117,11 @@ pub struct Playlist {
     pub current: Option<SongHit>,
     /// A song asked for and not yet started.
     loading: Option<(SongHit, Direction)>,
+    /// When on, moving forward picks a random song from the queue instead of its head. The
+    /// queue itself stays in its own order, so turning this off restores the normal run.
+    pub shuffle: bool,
+    /// The artist radio run that has taken over the queue, when one is active.
+    pub radio: Option<Radio>,
 }
 
 impl Playlist {
@@ -53,6 +132,91 @@ impl Playlist {
 
     pub fn is_loading(&self) -> bool {
         self.loading.is_some()
+    }
+
+    /// The browse id of the artist whose radio is active, if any.
+    pub fn radio_artist(&self) -> Option<&str> {
+        self.radio.as_ref().map(|radio| radio.artist_id.as_str())
+    }
+
+    pub fn radio_is_for(&self, artist_id: &str) -> bool {
+        self.radio_artist() == Some(artist_id)
+    }
+
+    pub fn radio_add_tracks(&mut self, hits: &[SongHit]) -> usize {
+        self.radio
+            .as_mut()
+            .map_or(0, |radio| radio.add(hits.iter().cloned()))
+    }
+
+    pub fn radio_album_finished(&mut self, id: &str) -> bool {
+        self.radio
+            .as_mut()
+            .is_some_and(|radio| radio.album_finished(id))
+    }
+
+    pub fn radio_next_album_request(&mut self) -> Option<String> {
+        self.radio.as_mut()?.next_album_request()
+    }
+
+    pub fn radio_in_flight(&self) -> usize {
+        self.radio.as_ref().map_or(0, Radio::in_flight)
+    }
+
+    #[cfg(test)]
+    pub fn radio_is_fetching(&self) -> bool {
+        self.radio.as_ref().is_some_and(Radio::is_fetching)
+    }
+
+    pub fn radio_upcoming(&self) -> Option<&SongHit> {
+        self.radio.as_ref().and_then(Radio::upcoming)
+    }
+
+    /// Whether moving forward has a song ready now: the queue head, or a radio song.
+    pub fn has_next(&self) -> bool {
+        match &self.radio {
+            Some(radio) => radio.has_next(),
+            None => !self.queue.is_empty(),
+        }
+    }
+
+    /// True when a radio has no songs left and no more albums to fetch, so it is over.
+    pub fn radio_exhausted(&self) -> bool {
+        self.radio
+            .as_ref()
+            .is_some_and(|radio| !radio.has_next() && !radio.is_fetching())
+    }
+
+    pub fn end_radio(&mut self) {
+        self.radio = None;
+    }
+
+    /// Replace the queue with an artist radio. `songs` are the tracks already known and `albums`
+    /// are album page ids to fetch; their tracks are fed in later with [`Self::radio_add_tracks`].
+    /// Returns the first song to load, when one is already known.
+    pub fn start_radio(
+        &mut self,
+        artist_id: String,
+        name: String,
+        songs: Vec<SongHit>,
+        albums: Vec<String>,
+    ) -> Option<SongHit> {
+        self.cancel(Direction::Forward);
+        self.queue.clear();
+        let mut radio = Radio {
+            artist_id,
+            name,
+            ..Radio::default()
+        };
+        radio.add(songs);
+        let mut seen_albums = HashSet::new();
+        for id in albums {
+            if seen_albums.insert(id.clone()) {
+                radio.albums_to_request.push_back(id);
+            }
+        }
+        self.radio = Some(radio);
+        self.advance()
     }
 
     /// Fill in what the songs here are missing from fresher copies of them (see
@@ -70,7 +234,13 @@ impl Playlist {
             .iter_mut()
             .chain(self.history.iter_mut())
             .chain(self.current.as_mut())
-            .chain(self.loading.as_mut().map(|(hit, _)| hit));
+            .chain(self.loading.as_mut().map(|(hit, _)| hit))
+            .chain(self.radio.iter_mut().flat_map(|radio| {
+                radio
+                    .pool
+                    .iter_mut()
+                    .chain(radio.upcoming.iter_mut())
+            }));
         for song in songs {
             if let Some(other) = by_id.get(song.video_id.as_str()) {
                 crate::library::fill_gaps(song, other);
@@ -87,6 +257,7 @@ impl Playlist {
     pub fn play_from(&mut self, results: &[SongHit], index: usize) -> Option<SongHit> {
         let hit = results.get(index)?.clone();
         self.cancel(Direction::Forward);
+        self.radio = None;
         self.queue = results[index + 1..].iter().cloned().collect();
         Some(self.begin(hit, Direction::Forward))
     }
@@ -94,6 +265,7 @@ impl Playlist {
     /// Play one song on its own, as a single pick from a search: the queue is left as it is.
     pub fn play_one(&mut self, hit: SongHit) -> SongHit {
         self.cancel(Direction::Forward);
+        self.radio = None;
         self.begin(hit, Direction::Forward)
     }
 
@@ -103,12 +275,18 @@ impl Playlist {
         self.advance()
     }
 
-    /// Pick the queue entry at `index`; the entries before it are skipped.
+    /// Pick the queue entry at `index`; the entries before it are skipped. The chosen song is
+    /// played even while shuffle is on, so picking a queued song always plays that song.
     pub fn skip_to(&mut self, index: usize) -> Option<SongHit> {
-        for _ in 0..index.min(self.queue.len()) {
+        if index >= self.queue.len() {
+            return None;
+        }
+        self.cancel(Direction::Forward);
+        for _ in 0..index {
             self.queue.pop_front();
         }
-        self.next()
+        let hit = self.queue.pop_front()?;
+        Some(self.begin(hit, Direction::Forward))
     }
 
     /// Add a song to the end of the queue. Nothing starts: the queue only waits for Next.
@@ -153,7 +331,13 @@ impl Playlist {
         if let Some(old) = self.current.replace(hit.clone()) {
             match direction {
                 Direction::Forward => self.file(old),
-                Direction::Back => self.queue.push_front(old),
+                Direction::Back => {
+                    // Radio owns the queue: going back replays an earlier song without putting one
+                    // into the queue that would outlive the radio run.
+                    if self.radio.is_none() {
+                        self.queue.push_front(old);
+                    }
+                }
             }
         }
         Some(hit)
@@ -189,7 +373,39 @@ impl Playlist {
     }
 
     fn advance(&mut self) -> Option<SongHit> {
-        let hit = self.queue.pop_front()?;
+        if self.radio.is_some() {
+            let picked = {
+                let radio = self.radio.as_mut().expect("radio checked");
+                let hit = match radio.upcoming.take() {
+                    Some(hit) => Some(hit),
+                    None => radio.pick(),
+                };
+                if hit.is_some() {
+                    // Pick the following song now, so its stream can resolve while this one plays.
+                    radio.upcoming = radio.pick();
+                }
+                hit
+            };
+            return match picked {
+                Some(hit) => Some(self.begin(hit, Direction::Forward)),
+                None => {
+                    if self.radio.as_ref().is_some_and(|radio| !radio.is_fetching()) {
+                        self.radio = None;
+                    }
+                    None
+                }
+            };
+        }
+        let hit = if self.shuffle {
+            let len = self.queue.len();
+            if len == 0 {
+                return None;
+            }
+            let index = rand::thread_rng().gen_range(0..len);
+            self.queue.remove(index)?
+        } else {
+            self.queue.pop_front()?
+        };
         Some(self.begin(hit, Direction::Forward))
     }
 
@@ -477,5 +693,126 @@ mod tests {
         // 104 songs were filed; the oldest four fell off.
         assert_eq!(playlist.history.len(), HISTORY_LIMIT);
         assert_eq!(playlist.history.front().unwrap().video_id, "s4");
+    }
+
+    #[test]
+    fn shuffle_picks_from_the_queue_without_reordering_it() {
+        let mut playlist = playing(&["a", "b", "c", "d"]);
+        playlist.shuffle = true;
+        let hit = playlist.next().expect("one of the queue");
+        let picked = hit.video_id.clone();
+        load(&mut playlist, Some(hit));
+        let expected: Vec<&str> = ["b", "c", "d"]
+            .into_iter()
+            .filter(|id| *id != picked)
+            .collect();
+        assert_eq!(ids(&playlist.queue), expected);
+        // Turning shuffle off restores the queue's own chronological order.
+        playlist.shuffle = false;
+        let next = playlist.next().expect("the head");
+        assert_eq!(next.video_id, expected[0]);
+    }
+
+    #[test]
+    fn shuffle_plays_every_queued_song_once() {
+        let mut playlist = playing(&["a", "b", "c", "d", "e"]);
+        playlist.shuffle = true;
+        let mut played = vec![playlist.current.as_ref().unwrap().video_id.clone()];
+        while let Some(hit) = playlist.next() {
+            played.push(hit.video_id.clone());
+            load(&mut playlist, Some(hit));
+        }
+        played.sort();
+        assert_eq!(played, ["a", "b", "c", "d", "e"]);
+        assert!(playlist.queue.is_empty());
+    }
+
+    #[test]
+    fn skipping_to_a_queue_entry_plays_that_song_even_with_shuffle_on() {
+        let mut playlist = playing(&["a", "b", "c", "d"]);
+        playlist.shuffle = true;
+        let hit = playlist.skip_to(1).expect("c");
+        load(&mut playlist, Some(hit));
+        assert_eq!(playlist.current.as_ref().unwrap().video_id, "c");
+        assert_eq!(ids(&playlist.queue), ["d"]);
+    }
+
+    #[test]
+    fn radio_replaces_the_queue_plays_every_song_once_and_ends() {
+        let mut playlist = playing(&["old", "queued"]);
+        playlist.enqueue(song("extra"));
+        let songs = vec![song("a"), song("b"), song("c")];
+        let first = playlist
+            .start_radio("UC1".into(), "Artist".into(), songs, Vec::new())
+            .expect("first song");
+        assert!(playlist.queue.is_empty());
+        let mut played = Vec::new();
+        load(&mut playlist, Some(first));
+        played.push(playlist.current.as_ref().unwrap().video_id.clone());
+        while let Some(hit) = playlist.next() {
+            load(&mut playlist, Some(hit));
+            played.push(playlist.current.as_ref().unwrap().video_id.clone());
+        }
+        played.sort();
+        assert_eq!(played, ["a", "b", "c"]);
+        assert!(playlist.radio.is_none());
+    }
+
+    #[test]
+    fn radio_waits_for_album_tracks_and_drops_duplicates() {
+        let mut playlist = Playlist::default();
+        let first = playlist
+            .start_radio(
+                "UC1".into(),
+                "Artist".into(),
+                vec![song("a")],
+                vec!["MPRE1".into()],
+            )
+            .expect("first song");
+        load(&mut playlist, Some(first));
+        // Nothing else is known yet: the radio waits for the album page instead of ending.
+        assert!(playlist.next().is_none());
+        assert!(playlist.radio_is_fetching());
+        assert_eq!(
+            playlist.radio_next_album_request().as_deref(),
+            Some("MPRE1")
+        );
+        assert_eq!(
+            playlist.radio_add_tracks(&[song("a"), song("b"), song("c")]),
+            2,
+            "a is already in the run"
+        );
+        let second = playlist.next().expect("second song");
+        let second_id = second.video_id.clone();
+        assert!(second_id == "b" || second_id == "c");
+        load(&mut playlist, Some(second));
+        let third = playlist.next().expect("third song");
+        assert!(third.video_id != "a" && third.video_id != second_id);
+        load(&mut playlist, Some(third));
+        assert!(playlist.radio_album_finished("MPRE1"));
+        assert!(!playlist.radio_album_finished("MPRE1"));
+        assert!(playlist.next().is_none());
+        assert!(playlist.radio.is_none());
+    }
+
+    #[test]
+    fn radio_back_does_not_put_songs_into_the_queue() {
+        let mut playlist = Playlist::default();
+        let first = playlist
+            .start_radio(
+                "UC1".into(),
+                "Artist".into(),
+                vec![song("a"), song("b")],
+                Vec::new(),
+            )
+            .expect("first song");
+        load(&mut playlist, Some(first));
+        let first_id = playlist.current.as_ref().unwrap().video_id.clone();
+        let second = playlist.next().expect("second song");
+        load(&mut playlist, Some(second));
+        let hit = playlist.back(false).expect("back to the first");
+        assert_eq!(hit.video_id, first_id);
+        load(&mut playlist, Some(hit));
+        assert!(playlist.queue.is_empty());
     }
 }

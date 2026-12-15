@@ -71,6 +71,10 @@ pub struct ThemeRec {
     pub background_blur: f32,
     #[serde(default = "default_transparency")]
     pub background_transparency: f32,
+    /// Whether this theme shows the audio visualizer behind every page when the global override
+    /// is off. Off by default, like a theme with no background of its own.
+    #[serde(default)]
+    pub global_visualizer: bool,
 }
 
 impl ThemeRec {
@@ -88,6 +92,7 @@ impl ThemeRec {
             background: None,
             background_blur: DEFAULT_BLUR,
             background_transparency: DEFAULT_TRANSPARENCY,
+            global_visualizer: false,
         }
     }
 }
@@ -109,6 +114,9 @@ struct Stored {
     /// Whether saved songs are downloaded to this device. On unless the listener turned it off.
     #[serde(default = "default_true")]
     downloads: bool,
+    /// Whether the audio visualizer shows behind every page. On by default.
+    #[serde(default = "default_true")]
+    global_visualizer: bool,
     /// Five band gains in dB. Missing (or short) lists fall back to flat.
     #[serde(default)]
     eq: Vec<f32>,
@@ -128,6 +136,7 @@ impl Default for Stored {
             background_blur: DEFAULT_BLUR,
             background_transparency: DEFAULT_TRANSPARENCY,
             downloads: true,
+            global_visualizer: true,
             eq: Vec::new(),
             themes: Vec::new(),
             active_theme: None,
@@ -273,6 +282,19 @@ impl Prefs {
         self.save();
     }
 
+    /// Whether the audio visualizer shows behind every page. On by default.
+    pub fn global_visualizer(&self) -> bool {
+        self.stored.global_visualizer
+    }
+
+    pub fn set_global_visualizer(&mut self, enabled: bool) {
+        if enabled == self.stored.global_visualizer {
+            return;
+        }
+        self.stored.global_visualizer = enabled;
+        self.save();
+    }
+
     /// The equalizer's ten band gains, in dB.
     pub fn eq(&self) -> [f32; 10] {
         normalise_eq(&self.stored.eq)
@@ -368,6 +390,7 @@ mod tests {
         let prefs = Prefs::open(&root);
         assert_eq!(prefs.volume(), DEFAULT_VOLUME);
         assert!(prefs.downloads(), "downloads are on by default");
+        assert!(prefs.global_visualizer(), "global visualizer is on by default");
         assert_eq!(prefs.eq(), [0.0; 10]);
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -384,6 +407,7 @@ mod tests {
             ThemeRec::new("Night", 0x1b2a4a, 0xc9d6ff, 0x7aa2ff),
             ThemeRec {
                 favorite: true,
+                global_visualizer: true,
                 ..ThemeRec::new("Rose", 0x2a0e18, 0xffd9e2, 0xff5d8f)
             },
         ];
@@ -426,5 +450,6 @@ mod tests {
         assert_eq!(rec.lyrics_outline, None);
         assert_eq!(rec.visualizer_mode, VisualizerColorRec::AlbumArt);
         assert_eq!(rec.visualizer_color, None);
+        assert!(!rec.global_visualizer, "old themes stay without a global visualizer");
     }
 }
