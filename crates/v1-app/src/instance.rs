@@ -47,6 +47,31 @@ mod imp {
         acquire_named("Local\\V1.App.SingleInstance")
     }
 
+    // Bring the running copy's window forward: a second launch handing it an archive (see
+    // `main`) is no use if the window stays buried, and the poll that takes the archive in
+    // only runs while frames do.
+    #[link(name = "user32")]
+    extern "system" {
+        fn FindWindowW(class: *const u16, title: *const u16) -> *mut c_void;
+        fn ShowWindow(window: *mut c_void, command: i32) -> i32;
+        fn SetForegroundWindow(window: *mut c_void) -> i32;
+    }
+
+    pub fn foreground_existing() {
+        let title: Vec<u16> = "V1".encode_utf16().chain(Some(0)).collect();
+        // SAFETY: the title string outlives the call; a null handle (no window found) is
+        // checked before either call that takes one.
+        let window = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };
+        if !window.is_null() {
+            // `SW_RESTORE`, then foreground: un-minimise first so the foreground request
+            // is honoured rather than left to the shell's flashing taskbar button.
+            unsafe {
+                ShowWindow(window, 9);
+                SetForegroundWindow(window);
+            }
+        }
+    }
+
     fn acquire_named(name: &str) -> Acquire {
         let wide: Vec<u16> = std::ffi::OsStr::new(name)
             .encode_wide()
@@ -81,6 +106,11 @@ pub use imp::Guard;
 /// Ask to be the one running copy of V1.
 pub fn acquire() -> Acquire {
     imp::acquire()
+}
+
+/// Bring the running copy's window to the front, if it has one.
+pub fn foreground_existing() {
+    imp::foreground_existing()
 }
 
 #[cfg(test)]

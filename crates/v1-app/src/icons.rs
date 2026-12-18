@@ -24,6 +24,7 @@ pub enum Icon {
     Menu,
     Search,
     ArrowLeft,
+    ArrowLeftRight,
     X,
     PanelLeft,
     PanelRight,
@@ -50,17 +51,22 @@ pub enum Icon {
     StarFilled,
     Image,
     Folder,
+    FolderInput,
+    FolderOutput,
     Reset,
     Repeat,
     Repeat1,
     Shuffle,
     Radio,
+    Pin,
+    CassetteTape,
+    Pen,
 }
 
 impl Icon {
     /// Every icon, for the tests that check each one parses and rasterizes.
     #[cfg(test)]
-    pub const ALL: [Icon; 38] = [
+    pub const ALL: [Icon; 44] = [
         Icon::House,
         Icon::Book,
         Icon::Disc,
@@ -68,6 +74,7 @@ impl Icon {
         Icon::Menu,
         Icon::Search,
         Icon::ArrowLeft,
+        Icon::ArrowLeftRight,
         Icon::X,
         Icon::PanelLeft,
         Icon::PanelRight,
@@ -94,11 +101,16 @@ impl Icon {
         Icon::StarFilled,
         Icon::Image,
         Icon::Folder,
+        Icon::FolderInput,
+        Icon::FolderOutput,
         Icon::Reset,
         Icon::Repeat,
         Icon::Repeat1,
         Icon::Shuffle,
         Icon::Radio,
+        Icon::Pin,
+        Icon::CassetteTape,
+        Icon::Pen,
     ];
 
     fn svg(self) -> &'static str {
@@ -111,6 +123,7 @@ impl Icon {
             Icon::Menu => include_str!("../assets/icons/menu.svg"),
             Icon::Search => include_str!("../assets/icons/search.svg"),
             Icon::ArrowLeft => include_str!("../assets/icons/arrow-left.svg"),
+            Icon::ArrowLeftRight => include_str!("../assets/icons/arrow-left-right.svg"),
             Icon::X => include_str!("../assets/icons/x.svg"),
             Icon::PanelLeft => include_str!("../assets/icons/panel-left.svg"),
             Icon::PanelRight => include_str!("../assets/icons/panel-right.svg"),
@@ -144,11 +157,16 @@ impl Icon {
             Icon::Star | Icon::StarFilled => include_str!("../assets/icons/star.svg"),
             Icon::Image => include_str!("../assets/icons/image.svg"),
             Icon::Folder => include_str!("../assets/icons/folder.svg"),
+            Icon::FolderInput => include_str!("../assets/icons/folder-input.svg"),
+            Icon::FolderOutput => include_str!("../assets/icons/folder-output.svg"),
             Icon::Reset => include_str!("../assets/icons/rotate-ccw.svg"),
             Icon::Repeat => include_str!("../assets/icons/repeat.svg"),
             Icon::Repeat1 => include_str!("../assets/icons/repeat-1.svg"),
             Icon::Shuffle => include_str!("../assets/icons/shuffle.svg"),
             Icon::Radio => include_str!("../assets/icons/radio.svg"),
+            Icon::Pin => include_str!("../assets/icons/pin.svg"),
+            Icon::CassetteTape => include_str!("../assets/icons/cassette-tape.svg"),
+            Icon::Pen => include_str!("../assets/icons/pen.svg"),
         }
     }
 
@@ -156,11 +174,7 @@ impl Icon {
     fn filled(self) -> bool {
         matches!(
             self,
-            Icon::Play
-                | Icon::Pause
-                | Icon::SkipBack
-                | Icon::SkipForward
-                | Icon::StarFilled
+            Icon::Play | Icon::Pause | Icon::SkipBack | Icon::SkipForward | Icon::StarFilled
         )
     }
 

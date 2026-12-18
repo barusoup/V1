@@ -26,6 +26,15 @@ use yt_client::SongHit;
 /// Songs kept in the history. Older ones fall off the front.
 pub const HISTORY_LIMIT: usize = 100;
 
+/// Where the current run of playback was started from, when it came from a parent collection's
+/// own play button. This is deliberately not derived from the current song's album or playlists it
+/// belongs to: playing a song from an album by another route must not light up that album's button.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Origin {
+    Album(String),
+    Playlist(String),
+}
+
 /// Which way a song is being loaded. It decides where the song that was playing goes once the
 /// new one starts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,7 +113,6 @@ impl Radio {
     pub fn has_next(&self) -> bool {
         self.upcoming.is_some() || !self.pool.is_empty()
     }
-
 }
 
 #[derive(Debug, Default)]
@@ -122,6 +130,14 @@ pub struct Playlist {
     pub shuffle: bool,
     /// The artist radio run that has taken over the queue, when one is active.
     pub radio: Option<Radio>,
+    /// The album or playlist whose own play button started this run, while it is still the source
+    /// playback is following. Any unrelated pick clears it; Next, Back and end-of-song keep it.
+    origin: Option<Origin>,
+    /// How many of the newest history entries belong to `origin`; going back past them leaves it.
+    origin_history: usize,
+    /// True until the origin's first song has actually started, when any current song is still
+    /// from the previous run and must not be counted as part of this origin's history.
+    origin_fresh: bool,
 }
 
 impl Playlist {
@@ -191,6 +207,22 @@ impl Playlist {
         self.radio = None;
     }
 
+    /// Playback of a parent collection ran out with nothing else queued: its button goes idle.
+    pub fn end_origin(&mut self) {
+        self.clear_origin();
+    }
+
+    /// The parent album or playlist this run is playing from, if any.
+    pub fn origin(&self) -> Option<&Origin> {
+        self.origin.as_ref()
+    }
+
+    fn clear_origin(&mut self) {
+        self.origin = None;
+        self.origin_history = 0;
+        self.origin_fresh = false;
+    }
+
     /// Replace the queue with an artist radio. `songs` are the tracks already known and `albums`
     /// are album page ids to fetch; their tracks are fed in later with [`Self::radio_add_tracks`].
     /// Returns the first song to load, when one is already known.
@@ -216,6 +248,7 @@ impl Playlist {
             }
         }
         self.radio = Some(radio);
+        self.clear_origin();
         self.advance()
     }
 
@@ -235,12 +268,11 @@ impl Playlist {
             .chain(self.history.iter_mut())
             .chain(self.current.as_mut())
             .chain(self.loading.as_mut().map(|(hit, _)| hit))
-            .chain(self.radio.iter_mut().flat_map(|radio| {
-                radio
-                    .pool
+            .chain(
+                self.radio
                     .iter_mut()
-                    .chain(radio.upcoming.iter_mut())
-            }));
+                    .flat_map(|radio| radio.pool.iter_mut().chain(radio.upcoming.iter_mut())),
+            );
         for song in songs {
             if let Some(other) = by_id.get(song.video_id.as_str()) {
                 crate::library::fill_gaps(song, other);
@@ -255,17 +287,43 @@ impl Playlist {
 
     /// Play `results[index]`. The songs after it become the queue. Returns the song to load.
     pub fn play_from(&mut self, results: &[SongHit], index: usize) -> Option<SongHit> {
+        self.play_from_as(results, index, None)
+    }
+
+    /// Play `results[index]` as a run sourced from `origin`: that parent's button started it. The
+    /// songs after it become the queue in their existing order. Returns the first song to load.
+    pub fn play_from_as(
+        &mut self,
+        results: &[SongHit],
+        index: usize,
+        origin: Option<Origin>,
+    ) -> Option<SongHit> {
         let hit = results.get(index)?.clone();
         self.cancel(Direction::Forward);
         self.radio = None;
+        let fresh = origin.is_some();
+        self.origin = origin;
+        self.origin_history = 0;
+        self.origin_fresh = fresh;
         self.queue = results[index + 1..].iter().cloned().collect();
         Some(self.begin(hit, Direction::Forward))
+    }
+
+    /// Repeat the whole queue of an origin run without losing its source or the history that
+    /// belongs to it. Used only by the queue-repeat loop at the natural end of a run.
+    pub fn replay_origin(&mut self, songs: &[SongHit], origin: Origin) -> Option<SongHit> {
+        let keep = self.origin_history;
+        let hit = self.play_from_as(songs, 0, Some(origin))?;
+        self.origin_history = keep;
+        self.origin_fresh = false;
+        Some(hit)
     }
 
     /// Play one song on its own, as a single pick from a search: the queue is left as it is.
     pub fn play_one(&mut self, hit: SongHit) -> SongHit {
         self.cancel(Direction::Forward);
         self.radio = None;
+        self.clear_origin();
         self.begin(hit, Direction::Forward)
     }
 
@@ -318,6 +376,14 @@ impl Playlist {
             return None;
         }
         let hit = self.history.pop_back()?;
+        if self.origin.is_some() {
+            if self.origin_history > 0 {
+                self.origin_history -= 1;
+            } else {
+                // The previous song came from before this origin's run began.
+                self.clear_origin();
+            }
+        }
         Some(self.begin(hit, Direction::Back))
     }
 
@@ -330,7 +396,13 @@ impl Playlist {
         let (hit, direction) = self.loading.take()?;
         if let Some(old) = self.current.replace(hit.clone()) {
             match direction {
-                Direction::Forward => self.file(old),
+                Direction::Forward => {
+                    let belongs = self.origin.is_some() && !self.origin_fresh;
+                    self.file(old);
+                    if belongs {
+                        self.origin_history += 1;
+                    }
+                }
                 Direction::Back => {
                     // Radio owns the queue: going back replays an earlier song without putting one
                     // into the queue that would outlive the radio run.
@@ -340,6 +412,7 @@ impl Playlist {
                 }
             }
         }
+        self.origin_fresh = false;
         Some(hit)
     }
 
@@ -348,6 +421,11 @@ impl Playlist {
     pub fn load_failed(&mut self, video_id: &str) -> bool {
         if self.loading_id() == Some(video_id) {
             self.loading = None;
+            // A failed first load never became an origin run, and there is no song of that origin
+            // to resume. (A later song failing leaves the run and its paused current song intact.)
+            if self.origin_fresh {
+                self.clear_origin();
+            }
             true
         } else {
             false
@@ -357,7 +435,12 @@ impl Playlist {
     /// The current song ended and nothing is loading: file it and move on to the queue head.
     pub fn finished(&mut self) -> Option<SongHit> {
         if let Some(old) = self.current.take() {
+            let belongs = self.origin.is_some() && !self.origin_fresh;
             self.file(old);
+            if belongs {
+                self.origin_history += 1;
+            }
+            self.origin_fresh = false;
         }
         self.next()
     }
@@ -365,6 +448,7 @@ impl Playlist {
     /// Playback stopped on its own (the stream failed mid-song). The song is not filed.
     pub fn stopped(&mut self) {
         self.current = None;
+        self.clear_origin();
     }
 
     fn begin(&mut self, hit: SongHit, direction: Direction) -> SongHit {
@@ -389,7 +473,11 @@ impl Playlist {
             return match picked {
                 Some(hit) => Some(self.begin(hit, Direction::Forward)),
                 None => {
-                    if self.radio.as_ref().is_some_and(|radio| !radio.is_fetching()) {
+                    if self
+                        .radio
+                        .as_ref()
+                        .is_some_and(|radio| !radio.is_fetching())
+                    {
                         self.radio = None;
                     }
                     None
@@ -814,5 +902,96 @@ mod tests {
         assert_eq!(hit.video_id, first_id);
         load(&mut playlist, Some(hit));
         assert!(playlist.queue.is_empty());
+    }
+
+    #[test]
+    fn an_origin_play_starts_at_the_first_song_then_follows_the_rest_in_order() {
+        let mut playlist = Playlist::default();
+        let album = Origin::Album("MPRE1".into());
+        let tracks = [song("a"), song("b"), song("c")];
+        let first = playlist
+            .play_from_as(&tracks, 0, Some(album.clone()))
+            .expect("first song");
+        assert_eq!(first.video_id, "a");
+        assert_eq!(ids(&playlist.queue), ["b", "c"]);
+        assert_eq!(playlist.origin(), Some(&album));
+        load(&mut playlist, Some(first));
+        for expected in ["b", "c"] {
+            let hit = playlist.next().expect("next in order");
+            assert_eq!(hit.video_id, expected);
+            load(&mut playlist, Some(hit));
+            assert_eq!(playlist.origin(), Some(&album));
+        }
+        // Another kind of pick is a new source: the album button must stop following playback.
+        let other = playlist.play_one(song("x"));
+        assert!(playlist.origin().is_none());
+        load(&mut playlist, Some(other));
+        assert!(playlist.origin().is_none());
+    }
+
+    #[test]
+    fn going_back_past_the_start_of_an_origin_run_leaves_it() {
+        let mut playlist = playing(&["old-a", "old-b"]);
+        let old = playlist.next().expect("old-b");
+        load(&mut playlist, Some(old));
+        assert!(playlist.origin().is_none());
+        let album = Origin::Album("MPRE1".into());
+        let first = playlist
+            .play_from_as(&[song("a"), song("b")], 0, Some(album.clone()))
+            .expect("a");
+        load(&mut playlist, Some(first));
+        let second = playlist.next().expect("b");
+        load(&mut playlist, Some(second));
+        // Back to the album's first song keeps the album as the source.
+        let back = playlist.back(false).expect("first album song");
+        assert_eq!(back.video_id, "a");
+        load(&mut playlist, Some(back));
+        assert_eq!(playlist.origin(), Some(&album));
+        // One more back crosses into the previous, unrelated run.
+        let older = playlist.back(false).expect("old-b");
+        assert_eq!(older.video_id, "old-b");
+        assert!(playlist.origin().is_none());
+    }
+
+    #[test]
+    fn radio_clears_an_origin_and_a_failed_first_load_does_not_keep_one() {
+        let mut playlist = Playlist::default();
+        let album = Origin::Album("MPRE1".into());
+        let first = playlist
+            .play_from_as(&[song("a")], 0, Some(album))
+            .expect("a");
+        assert!(playlist.load_failed(&first.video_id));
+        assert!(playlist.origin().is_none());
+
+        playlist
+            .play_from_as(&[song("a")], 0, Some(Origin::Playlist("p1".into())))
+            .expect("a");
+        playlist
+            .start_radio("UC1".into(), "Artist".into(), vec![song("r")], Vec::new())
+            .expect("radio song");
+        assert!(playlist.origin().is_none());
+    }
+
+    #[test]
+    fn repeating_a_queue_can_keep_the_origin_that_started_it() {
+        let mut playlist = Playlist::default();
+        let album = Origin::Album("MPRE1".into());
+        let first = playlist
+            .play_from_as(&[song("a"), song("b")], 0, Some(album.clone()))
+            .expect("a");
+        load(&mut playlist, Some(first));
+        let next = playlist.next().expect("b");
+        load(&mut playlist, Some(next));
+        assert!(playlist.finished().is_none());
+        let looped = playlist
+            .replay_origin(&[song("a"), song("b")], album.clone())
+            .expect("a again");
+        load(&mut playlist, Some(looped));
+        assert_eq!(playlist.origin(), Some(&album));
+        // Back from the looped first song reaches the run's previous last song, still the album.
+        let back = playlist.back(false).expect("the previous b");
+        assert_eq!(back.video_id, "b");
+        load(&mut playlist, Some(back));
+        assert_eq!(playlist.origin(), Some(&album));
     }
 }

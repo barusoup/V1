@@ -22,6 +22,7 @@ mod instance;
 mod library;
 mod media;
 mod playlist;
+mod playlists;
 mod prefs;
 mod spectrum;
 mod store;
@@ -661,7 +662,7 @@ impl ApplicationHandler<UserEvent> for Host {
         // moment there is real motion, the loop goes back to the full refresh rate.
         if self.state.animating() || self.drag.is_some() {
             self.pace(event_loop, self.frame_period());
-        } else if self.state.is_playing() {
+        } else if self.state.is_playing() || self.state.clip_playing() {
             self.pace(event_loop, self.playback_period());
         } else if self.state.busy() || self.state.awaiting_covers() {
             self.pace(event_loop, WAITING_FRAME);
@@ -999,6 +1000,9 @@ impl Host {
 
         match sequence {
             None => {
+                if let Ok(tab) = std::env::var("V1_SHOT_SWITCH") {
+                    self.state.shot_switch_tab(&tab);
+                }
                 let pos = hover.unwrap_or(self.mouse);
                 shot_step(
                     ui,
@@ -1388,17 +1392,50 @@ fn main() {
         smoke();
         return;
     }
-    // One running copy per session. A second launch exits silently. `--shot` builds one frame and
-    // exits by itself, so it stays outside the guard and can be used for screenshots.
+    // An archive handed to this launch by the file manager (V1 is the default `.v1p`
+    // handler; see `identity`): the first free argument with that extension. Flags are never
+    // files, and a screenshot run imports nothing.
+    let archive_arg = if shot_mode {
+        None
+    } else {
+        arguments
+            .iter()
+            .skip(1)
+            .find(|argument| !argument.starts_with('-'))
+            .map(PathBuf::from)
+            .filter(|path| {
+                path.extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case(playlists::ARCHIVE_EXT))
+            })
+    };
+    // One running copy per session. A second launch exits silently, apart from leaving any
+    // archive it was handed in the pending-imports folder and bringing the running window
+    // forward to take it. `--shot` builds one frame and exits by itself, so it stays outside
+    // the guard and can be used for screenshots.
     let _instance = if shot_mode {
         None
     } else {
         match instance::acquire() {
             instance::Acquire::First(guard) => Some(guard),
-            instance::Acquire::AlreadyRunning => return,
+            instance::Acquire::AlreadyRunning => {
+                if let Some(path) = &archive_arg {
+                    let _ = playlists::queue_import(&data_dir(), path);
+                    instance::foreground_existing();
+                }
+                return;
+            }
             instance::Acquire::Unavailable => None,
         }
     };
+    if let Some(path) = &archive_arg {
+        let _ = playlists::queue_import(&data_dir(), path);
+    }
+    // Be the default `.v1p` handler (registration plus the shell's own default-setting call),
+    // on a thread of its own: the window should not wait on the registry.
+    #[cfg(windows)]
+    if !shot_mode {
+        identity::associate_archive_in_background();
+    }
     // A handoff marker covers the gap while the installer replaces this build. Launches of the old
     // build exit silently; the installer's `--updated` launch claims the handoff and continues.
     if !shot_mode && update::blocked_by_update(updated) {

@@ -10,6 +10,7 @@
 //! editing and scrolling.
 
 use std::cell::Cell;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use dream::texture::GpuTexture;
@@ -66,13 +67,15 @@ impl SliderId {
     }
 }
 
-/// A queue row being dragged by its handle. `from` is the row's place in the queue when the drag
-/// began, `to` the place it is over now, and `grab` how far below the row's top the handle was held.
+/// A track row being dragged by its handle, in the queue or on a playlist's page. `from` is the
+/// row's place in that list when the drag began, `to` the place it is over now, `grab` how far
+/// below the row's top the handle was held, and `playlist` which kind of list owns the drag.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct QueueDrag {
     pub from: usize,
     pub to: usize,
     pub grab: f32,
+    pub playlist: bool,
 }
 
 impl QueueDrag {
@@ -117,6 +120,8 @@ pub struct Cx<'a> {
     /// Textures this frame drew a stand-in for.
     pub wanted_icons: Vec<(Icon, u32)>,
     pub wanted_covers: Vec<String>,
+    /// Playlist clips the frame drew (or wants to draw), in the order they should get decoders.
+    pub wanted_clips: Vec<(String, PathBuf)>,
     /// Songs drawn this frame whose album (or its link) is still missing, so the host can look the
     /// metadata up once each and retry later.
     pub wanted_meta: Vec<yt_client::SongHit>,

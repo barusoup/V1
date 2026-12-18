@@ -232,6 +232,14 @@ impl Ui {
             } else if caret_px > state.scroll + window {
                 state.scroll = caret_px - window;
             }
+            // V1: when text is deleted or the field widens, scroll must relax with it. The caret
+            // only needs `max_scroll` of scroll to remain at the right edge; keeping more than that
+            // hid the start of a name that now fits (or sat at the caret with all preceding glyphs
+            // clipped). When the whole text fits, this is zero.
+            let max_scroll = (caret_px - window).max(0.0);
+            if state.scroll > max_scroll {
+                state.scroll = max_scroll;
+            }
             let sel_targets = selection.as_ref().and_then(|range| {
                 text_layout.as_deref().map(|layout| {
                     (

@@ -20,6 +20,9 @@ Windows is the only target, as upstream's `main` is Windows-only (macOS + Metal 
   frosted-glass chrome and the sidebar's inward fillets.
 - `Ui::label_wrapped_scaled` in `src/bedframe/widgets/controls.rs` — scales an already laid-out
   text run without re-rasterizing, used for the animated lyric transitions.
+- `text_field` in `src/bedframe/widgets/text.rs` — its horizontal scroll now relaxes when text is
+  removed or the field widens, so deleting or retyping no longer leaves the start of a short value
+  clipped off-screen. V1's inline playlist rename depends on this.
 
 ## Keeping this copy current
 

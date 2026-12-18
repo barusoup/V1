@@ -77,6 +77,21 @@ Section "Install"
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoModify" 1
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoRepair" 1
 
+  ; The `.v1p` playlist archive handler, per user like the install itself. This registers
+  ; the ProgId and the app's capabilities; on its first run V1 also claims the extension as
+  ; the default through the shell's association API (see `identity.rs` in the app), which an
+  ; installer cannot do on Windows 10+.
+  WriteRegStr HKCU "Software\Classes\.v1p" "" "V1.Playlist"
+  WriteRegStr HKCU "Software\Classes\V1.Playlist" "" "V1 Playlist"
+  WriteRegStr HKCU "Software\Classes\V1.Playlist\DefaultIcon" "" '"$INSTDIR\${APP_EXE}",0'
+  WriteRegStr HKCU "Software\Classes\V1.Playlist\shell\open\command" "" '"$INSTDIR\${APP_EXE}" "%1"'
+  WriteRegStr HKCU "Software\Classes\Applications\${APP_EXE}\SupportedTypes" ".v1p" ""
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.v1p\OpenWithProgids" "V1.Playlist" ""
+  WriteRegStr HKCU "Software\V1\Capabilities" "ApplicationName" "${APP_NAME}"
+  WriteRegStr HKCU "Software\V1\Capabilities" "ApplicationDescription" "V1 music player"
+  WriteRegStr HKCU "Software\V1\Capabilities\FileAssociations" ".v1p" "V1.Playlist"
+  WriteRegStr HKCU "Software\RegisteredApplications" "V1" "Software\V1\Capabilities"
+
   CreateDirectory "$SMPROGRAMS\${APP_NAME}"
   CreateShortcut "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}"
   CreateShortcut "$SMPROGRAMS\${APP_NAME}\Uninstall ${APP_NAME}.lnk" "$INSTDIR\uninstall.exe"
@@ -95,6 +110,11 @@ Section "Uninstall"
   Delete "$SMPROGRAMS\${APP_NAME}\Uninstall ${APP_NAME}.lnk"
   RMDir "$SMPROGRAMS\${APP_NAME}"
 
+  DeleteRegValue HKCU "Software\RegisteredApplications" "V1"
+  DeleteRegKey HKCU "Software\Classes\.v1p"
+  DeleteRegKey HKCU "Software\Classes\V1.Playlist"
+  DeleteRegKey HKCU "Software\Classes\Applications\${APP_EXE}"
+  DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.v1p\OpenWithProgids"
   DeleteRegKey HKCU "${UNINSTALL_KEY}"
   DeleteRegKey HKCU "Software\${APP_NAME}"
   ; The library, downloads and caches under %LOCALAPPDATA%\v1 are kept on purpose.

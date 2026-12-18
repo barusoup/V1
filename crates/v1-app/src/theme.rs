@@ -273,6 +273,11 @@ pub fn panel() -> Color {
 pub fn raised() -> Color {
     palette().raised
 }
+/// A playlist's empty artwork: a quiet dark tile, a step below other raised shapes and with no
+/// glyph on it.
+pub fn placeholder() -> Color {
+    mix(palette().raised, palette().bg, 0.35)
+}
 
 // Interaction states are opaque tonal steps, not white-at-low-alpha washes. The swapchain is sRGB
 // and blends in linear light, so a 6% white wash lands nearer 30% grey on screen; opaque colours

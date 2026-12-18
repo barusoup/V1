@@ -230,31 +230,50 @@ async fn fetch_cover(
     url: &str,
 ) -> Option<(u32, u32, Vec<u8>)> {
     // A cover kept for a saved item is read from disk, so it shows offline and without a request.
-    let bytes = match tokio::fs::read(kept_cover_path(data_dir, url)).await {
-        Ok(bytes) => bytes,
-        Err(_) => http
-            .get(cover_url(url))
-            .send()
-            .await
-            .ok()?
-            .error_for_status()
-            .ok()?
-            .bytes()
-            .await
-            .ok()?
-            .to_vec(),
+    // A playlist's picture is a file of the listener's own, and is read the same way. Its crop
+    // preview is the exception to square thumbnails: it keeps its own proportions for framing.
+    let (bytes, preview) = if let Some(path) = url.strip_prefix(crate::playlists::LOCAL_PREVIEW) {
+        (tokio::fs::read(path).await.ok()?, true)
+    } else if let Some(path) = url.strip_prefix(crate::playlists::LOCAL_COVER) {
+        (tokio::fs::read(path).await.ok()?, false)
+    } else {
+        let bytes = match tokio::fs::read(kept_cover_path(data_dir, url)).await {
+            Ok(bytes) => bytes,
+            Err(_) => http
+                .get(cover_url(url))
+                .send()
+                .await
+                .ok()?
+                .error_for_status()
+                .ok()?
+                .bytes()
+                .await
+                .ok()?
+                .to_vec(),
+        };
+        (bytes, false)
     };
-    tokio::task::spawn_blocking(move || {
-        let image = image::load_from_memory(&bytes).ok()?;
+    tokio::task::spawn_blocking(move || decode_cover(&bytes, preview))
+        .await
+        .ok()?
+}
+
+/// Decode fetched bytes to RGBA8. Covers become square thumbnails; a crop preview keeps its own
+/// proportions so the framing rectangle is never stretched to a square canvas.
+fn decode_cover(bytes: &[u8], preview: bool) -> Option<(u32, u32, Vec<u8>)> {
+    let image = image::load_from_memory(bytes).ok()?;
+    if preview {
+        let rgba = image.to_rgba8();
+        let (width, height) = rgba.dimensions();
+        Some((width, height, rgba.into_raw()))
+    } else {
         let square = image.resize_to_fill(
             COVER_SIZE,
             COVER_SIZE,
             image::imageops::FilterType::Triangle,
         );
         Some((COVER_SIZE, COVER_SIZE, square.to_rgba8().into_raw()))
-    })
-    .await
-    .ok()?
+    }
 }
 
 /// Handle to the backend thread.
@@ -809,4 +828,39 @@ async fn serve(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn landscape_jpeg() -> Vec<u8> {
+        let image = image::RgbImage::from_fn(320, 180, |x, y| {
+            image::Rgb([(x % 256) as u8, (y % 256) as u8, 120])
+        });
+        let mut bytes = Vec::new();
+        image::DynamicImage::ImageRgb8(image)
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Jpeg,
+            )
+            .unwrap();
+        bytes
+    }
+
+    #[test]
+    fn a_crop_preview_keeps_its_proportions_while_covers_stay_square() {
+        let bytes = landscape_jpeg();
+        let (w, h, rgba) = decode_cover(&bytes, true).expect("preview decodes");
+        assert_eq!(
+            (w, h),
+            (320, 180),
+            "the preview is not squashed into a square texture"
+        );
+        assert_eq!(rgba.len(), 320 * 180 * 4);
+
+        let (w, h, rgba) = decode_cover(&bytes, false).expect("cover decodes");
+        assert_eq!((w, h), (COVER_SIZE, COVER_SIZE));
+        assert_eq!(rgba.len() as u32, COVER_SIZE * COVER_SIZE * 4);
+    }
 }

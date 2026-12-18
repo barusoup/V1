@@ -390,7 +390,10 @@ mod tests {
         let prefs = Prefs::open(&root);
         assert_eq!(prefs.volume(), DEFAULT_VOLUME);
         assert!(prefs.downloads(), "downloads are on by default");
-        assert!(prefs.global_visualizer(), "global visualizer is on by default");
+        assert!(
+            prefs.global_visualizer(),
+            "global visualizer is on by default"
+        );
         assert_eq!(prefs.eq(), [0.0; 10]);
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -450,6 +453,9 @@ mod tests {
         assert_eq!(rec.lyrics_outline, None);
         assert_eq!(rec.visualizer_mode, VisualizerColorRec::AlbumArt);
         assert_eq!(rec.visualizer_color, None);
-        assert!(!rec.global_visualizer, "old themes stay without a global visualizer");
+        assert!(
+            !rec.global_visualizer,
+            "old themes stay without a global visualizer"
+        );
     }
 }

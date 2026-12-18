@@ -450,6 +450,74 @@ fn text_field_click_away_blurs() {
 }
 
 #[test]
+fn text_field_scroll_relaxes_when_text_is_deleted_or_field_widens() {
+    let mut u = ui();
+    let narrow = Rect::new(0.0, 0.0, 120.0, 30.0);
+    let mut text = String::from("a very long playlist name that has to scroll");
+    u.begin(
+        UiInput {
+            mouse: (20.0, 15.0),
+            mouse_pressed: true,
+            ..Default::default()
+        },
+        (800.0, 600.0),
+    );
+    u.text_field("name", narrow, &mut text, ButtonStyle::new(FontId(0)));
+    u.end();
+    let id = u.id("name");
+    // Put the caret at the end and draw a frame: the long value scrolls to follow it.
+    {
+        let state = u.editors.get_mut(&id).unwrap();
+        state.caret = text.len();
+        state.anchor = text.len();
+    }
+    u.begin(UiInput::default(), (800.0, 600.0));
+    u.text_field("name", narrow, &mut text, ButtonStyle::new(FontId(0)));
+    u.end();
+    assert!(u.editors[&id].scroll > 0.0, "a long value should scroll");
+
+    // Deleting down to a value that fits must bring the scroll back to zero instead of leaving
+    // the first letters clipped off-screen.
+    text = String::from("test");
+    {
+        let state = u.editors.get_mut(&id).unwrap();
+        state.caret = text.len();
+        state.anchor = text.len();
+    }
+    u.begin(UiInput::default(), (800.0, 600.0));
+    u.text_field("name", narrow, &mut text, ButtonStyle::new(FontId(0)));
+    u.end();
+    assert_eq!(
+        u.editors[&id].scroll, 0.0,
+        "a value that fits must show from its first letter"
+    );
+
+    // The same relaxation applies when the field simply widens under a value still being edited.
+    text = String::from("another long playlist name that must scroll again");
+    {
+        let state = u.editors.get_mut(&id).unwrap();
+        state.caret = text.len();
+        state.anchor = text.len();
+    }
+    u.begin(UiInput::default(), (800.0, 600.0));
+    u.text_field("name", narrow, &mut text, ButtonStyle::new(FontId(0)));
+    u.end();
+    assert!(u.editors[&id].scroll > 0.0);
+    u.begin(UiInput::default(), (800.0, 600.0));
+    u.text_field(
+        "name",
+        Rect::new(0.0, 0.0, 900.0, 30.0),
+        &mut text,
+        ButtonStyle::new(FontId(0)),
+    );
+    u.end();
+    assert_eq!(
+        u.editors[&id].scroll, 0.0,
+        "widening must drop the stale scroll"
+    );
+}
+
+#[test]
 fn text_field_selection_highlight_animates() {
     let mut u = ui();
     let rect = Rect::new(0.0, 0.0, 300.0, 30.0);

@@ -38,7 +38,8 @@ use crate::background::Background;
 use crate::gpu::{CoverImage, Gpu};
 use crate::icons::{self, Icon};
 use crate::library::{Effects, Library};
-use crate::playlist::Playlist;
+use crate::playlist::{Origin, Playlist};
+use crate::playlists::{self, Playlists};
 use crate::prefs::{Prefs, ThemeRec, VisualizerColorRec, DEFAULT_VOLUME, EQ_RANGE_DB};
 use crate::spectrum::{self, Spectrum};
 use crate::theme::{self, ease_out, fade, mix};
@@ -47,23 +48,28 @@ use crate::widgets::{hash, Cx, QueueDrag, SliderId};
 
 type P = (f32, f32);
 
+mod playlist_pages;
+use playlist_pages::PlaylistMenu;
+
 /// The destinations in the sidebar. Adding a tab is: a variant here, an icon, and a `match` arm in
 /// [`page`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     Library,
     Queue,
+    Playlists,
     /// Reached from the button at the bottom of the sidebar, not from the tab list.
     Settings,
 }
 
 impl Tab {
-    const ALL: [Tab; 2] = [Tab::Library, Tab::Queue];
+    const ALL: [Tab; 3] = [Tab::Library, Tab::Playlists, Tab::Queue];
 
     fn label(self) -> &'static str {
         match self {
             Tab::Library => "Collection",
             Tab::Queue => "Queue",
+            Tab::Playlists => "Playlists",
             Tab::Settings => "Settings",
         }
     }
@@ -72,7 +78,19 @@ impl Tab {
         match self {
             Tab::Library => Icon::Book,
             Tab::Queue => Icon::Menu,
+            Tab::Playlists => Icon::CassetteTape,
             Tab::Settings => Icon::Settings,
+        }
+    }
+
+    /// The hover spring's index. Every destination owns a distinct slot, including Settings, which
+    /// sits at the foot of the sidebar but must never share a wash with a destination above it.
+    fn hover_key(self) -> u32 {
+        match self {
+            Tab::Library => 0,
+            Tab::Queue => 1,
+            Tab::Playlists => 2,
+            Tab::Settings => 3,
         }
     }
 }
@@ -151,6 +169,8 @@ impl ResultsTab {
 enum Detail {
     Artist(String),
     Album(String),
+    /// One of the listener's playlists, by id.
+    Playlist(String),
 }
 
 /// The pages opened over the results or the tab. `top` is the one showing (`None` is the results or
@@ -360,6 +380,9 @@ enum Action {
     PlayDetail(usize),
     /// Start this artist's radio, or pause/resume it when it is already playing.
     ToggleRadio(String),
+    /// Play an album or playlist from its first song, or pause/resume it when it is already the
+    /// source of playback.
+    PlayOrigin(Origin),
     /// Play the search's top result, when it is a song.
     PlayTop,
     /// Save a song, or unsave it if it is saved.
@@ -385,6 +408,49 @@ enum Action {
     Enqueue(yt_client::SongHit),
     /// Open the menu for a track, at the pointer.
     OpenMenu(TrackMenu),
+    /// Open a playlist's menu, at the pointer.
+    OpenPlaylistMenu(PlaylistMenu),
+    /// Open the new-playlist editor, with `song` in it when it was started from a song's menu.
+    OpenPlaylistEditor {
+        song: Option<yt_client::SongHit>,
+    },
+    /// Offer New or Import, from the Playlists page's new-playlist tile.
+    OpenNewPlaylistMenu,
+    /// Export this playlist as a `.v1p` archive to a chosen file.
+    ExportPlaylist(String),
+    /// Import a playlist from a chosen `.v1p` archive.
+    ImportPlaylist,
+    /// Turn a playlist's name on its page into an editable field.
+    BeginPlaylistRename(String),
+    /// Save the name typed on the playlist's page.
+    CommitPlaylistRename,
+    /// Open the OS file picker for a playlist's thumbnail; a chosen file goes straight to cropping.
+    PickPlaylistThumbnail(String),
+    /// Add every song of a playlist to the end of the queue.
+    EnqueuePlaylist(String),
+    /// Pin a playlist to the sidebar, or unpin it.
+    SetPinned {
+        id: String,
+        pinned: bool,
+    },
+    /// Delete a playlist, once its confirmation has been given.
+    DeletePlaylist(String),
+    /// Add a song to the end of a playlist.
+    AddToPlaylist {
+        id: String,
+        hit: yt_client::SongHit,
+    },
+    /// Take a song off a playlist, by its place in it.
+    RemovePlaylistSong {
+        id: String,
+        index: usize,
+    },
+    /// Move a playlist's song from one place to another, after dragging its handle.
+    ReorderPlaylistSong {
+        id: String,
+        from: usize,
+        to: usize,
+    },
     /// Switch to a theme by name, or to Default with `None`.
     SetTheme(Option<String>),
     /// Pin or unpin one of the listener's themes.
@@ -592,6 +658,32 @@ pub struct State {
     demo_track: Option<TrackView>,
     /// The track menu, while it is open (see [`TrackMenu`]).
     menu: Option<TrackMenu>,
+    /// The playlists the listener made, and the pins in the sidebar.
+    playlists: Playlists,
+    /// The playlist menu, while it is open.
+    playlist_menu: Option<PlaylistMenu>,
+    /// The New/Import popup from the Playlists page's new-playlist tile, while it is open.
+    new_playlist_menu: bool,
+    /// The popup panel to morph the new-playlist dialog out of, set when New is chosen there
+    /// and taken by the editor it opens.
+    playlist_morph_from: Option<Rect>,
+    /// Set when a press on a playlist dialog's veil closed it during this frame's draw, so
+    /// that same press does not fall through to the window-drag from the top strip below.
+    editor_veil_closed: bool,
+    /// The playlist editor, while it is open.
+    playlist_editor: Option<playlist_pages::Editor>,
+    /// An inline rename of a playlist's name on its own page, while in progress.
+    playlist_rename: Option<playlist_pages::Rename>,
+    /// An album whose play button was pressed before its page arrived. Its songs start playing as
+    /// soon as the answer lands; any other playback pick cancels the wait.
+    pending_origin: Option<Origin>,
+    /// Numbers each editor session, so work answering an earlier one is not shown in a later one.
+    playlist_ticket: u64,
+    playlist_tx: Sender<playlist_pages::Work>,
+    playlist_rx: Receiver<playlist_pages::Work>,
+    /// When the pending-imports folder was last checked for an archive a second launch
+    /// (a double-clicked `.v1p`) left there; `None` until the first check.
+    import_check_at: Option<Instant>,
     /// The themes the listener made, mirroring what is saved.
     themes: Vec<ThemeRec>,
     data_dir: std::path::PathBuf,
@@ -809,6 +901,7 @@ enum ConfirmDialog {
     Downloads,
     DeleteTheme(String),
     RemoveBackground,
+    DeletePlaylist(String),
 }
 
 impl Default for Settings {
@@ -845,6 +938,8 @@ struct TrackMenu {
     /// Where the pointer was when the menu opened. The menu's top-left corner goes here, pulled
     /// back inside the window if it would run off the edge.
     at: P,
+    /// The menu is listing playlists to add the song to, rather than its usual lines.
+    pick: bool,
 }
 
 impl<'a> Row<'a> {
@@ -928,6 +1023,8 @@ impl State {
             prefs.background_blur(),
         );
         let eq = prefs.eq();
+        let playlists = Playlists::open(&data_dir);
+        let (playlist_tx, playlist_rx) = mpsc::channel();
         let backend = Backend::start(data_dir.clone());
         let (opened_tx, opened_rx) = mpsc::channel();
         let background_prep_pending = std::sync::Arc::new((
@@ -1058,6 +1155,18 @@ impl State {
             spectrum_live: false,
             demo_track: None,
             menu: None,
+            playlists,
+            playlist_menu: None,
+            new_playlist_menu: false,
+            playlist_morph_from: None,
+            editor_veil_closed: false,
+            playlist_editor: None,
+            playlist_rename: None,
+            pending_origin: None,
+            playlist_ticket: 0,
+            import_check_at: None,
+            playlist_tx,
+            playlist_rx,
             themes,
             data_dir,
             settings: Settings::default(),
@@ -1081,8 +1190,32 @@ impl State {
     /// Close the track menu or confirmation dialog. Escape does this.
     pub fn close_menu(&mut self) {
         self.menu = None;
+        self.playlist_menu = None;
+        self.new_playlist_menu = false;
+        // Escape cancels an inline rename like a click away; its editing line collapses smoothly.
+        if let Some(edit) = self.playlist_rename.as_mut() {
+            edit.closing = true;
+            edit.focus = false;
+        }
+        if self.playlist_editor.is_some() {
+            playlist_pages::close_editor(self);
+        }
         self.settings.confirm_dialog = None;
         self.settings.color_picker = None;
+    }
+
+    /// Whether something is up that takes the whole window: the editor, a confirmation, or the
+    /// colour picker. What lies under it takes no presses.
+    fn modal_open(&self) -> bool {
+        self.settings.confirm_dialog.is_some()
+            || self.settings.color_picker.is_some()
+            || self.playlist_editor.is_some()
+            || self.new_playlist_menu
+    }
+
+    /// Whether any playlist's looping clip is playing, so the host keeps its frames coming.
+    pub fn clip_playing(&self) -> bool {
+        self.gpu.clip_playing()
     }
 
     /// A release has been downloaded and verified; show the sidebar entry.
@@ -1095,8 +1228,55 @@ impl State {
         std::mem::take(&mut self.update.install_requested)
     }
 
+    /// Import the archive at `path`, reporting either way in the status line. Shared by the
+    /// import picker and by archives handed over through the pending-imports folder.
+    fn import_archive_file(&mut self, path: &std::path::Path) {
+        let outcome = std::fs::metadata(path)
+            .map_err(|error| error.to_string())
+            .and_then(|meta| {
+                if meta.len() > playlists::MAX_ARCHIVE_BYTES {
+                    return Err("that archive is too large to import".to_owned());
+                }
+                std::fs::read(path).map_err(|error| error.to_string())
+            })
+            .and_then(|bytes| playlists::import_archive(&bytes, &mut self.playlists));
+        match outcome {
+            Ok(id) => {
+                let name = self
+                    .playlists
+                    .get(&id)
+                    .map(|rec| rec.name.as_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                self.status = format!("Imported “{name}”");
+                // Land on the new playlist's page, whether it came from the import picker or
+                // from opening V1 with the archive (the pending-imports pump calls this too).
+                self.open(Detail::Playlist(id));
+            }
+            Err(error) => {
+                self.status = format!("Could not import that playlist: {error}");
+            }
+        }
+    }
+
+    /// Take archives a second launch left in the pending-imports folder (the double-clicked
+    /// `.v1p` case) and import them. Polled at most twice a second: the folder check is a
+    /// directory read, and half a second is sooner than a person can look away and back.
+    fn pump_pending_imports(&mut self) {
+        let due = self.import_check_at.is_none_or(|at| Instant::now() >= at);
+        if !due {
+            return;
+        }
+        self.import_check_at = Some(Instant::now() + Duration::from_millis(500));
+        for path in playlists::take_pending_imports(&self.data_dir) {
+            self.import_archive_file(&path);
+        }
+    }
+
     /// Drain backend events. Called once per frame, before the build.
     pub fn pump(&mut self) {
+        self.pump_pending_imports();
+        playlist_pages::pump(self);
         while let Ok(done) = self.background_prep_rx.try_recv() {
             if done.id != self.background_prep_id {
                 if let Ok(path) = done.result {
@@ -1261,6 +1441,10 @@ impl State {
                 Event::Album { id, result } => {
                     // A radio that is waiting on this album takes its tracks as soon as they arrive.
                     let radio_album = self.playlist.radio_album_finished(&id);
+                    let want_origin = self.pending_origin.as_ref().is_some_and(
+                        |origin| matches!(origin, Origin::Album(album) if album == &id),
+                    );
+                    let failed = result.is_err();
                     // A saved album stored without its tracks (pages once came back empty) is
                     // filled in, and its songs saved, once a full page arrives.
                     if let Ok(page) = &result {
@@ -1277,7 +1461,18 @@ impl State {
                             self.run_effects(effects);
                         }
                     }
-                    self.albums.insert(id, loaded(result));
+                    self.albums.insert(id.clone(), loaded(result));
+                    if want_origin {
+                        // A press on an album card's play button waited for these tracks. Start
+                        // from the first as soon as they are here; a failed/empty page just ends
+                        // the wait, leaving the button idle again.
+                        let tracks = match self.albums.get(&id) {
+                            Some(Loaded::Ready(page)) if !failed => page.tracks.clone(),
+                            _ => Vec::new(),
+                        };
+                        self.pending_origin = None;
+                        self.begin_origin(Origin::Album(id), tracks);
+                    }
                 }
                 Event::Length { video_id, seconds } => match seconds {
                     Some(seconds) => {
@@ -1508,6 +1703,11 @@ impl State {
                     hits.extend(page.songs.iter());
                 }
             }
+            Some(Detail::Playlist(id)) => {
+                if let Some(rec) = self.playlists.get(id) {
+                    hits.extend(rec.songs.iter());
+                }
+            }
             Some(Detail::Album(id)) => {
                 if let Some(Loaded::Ready(page)) = self.albums.get(id) {
                     hits.extend(page.tracks.iter());
@@ -1606,9 +1806,15 @@ impl State {
                         && !self.cycle.is_empty() =>
                     {
                         let cycle = self.cycle.clone();
-                        self.playlist.play_from(&cycle, 0)
+                        match self.playlist.origin().cloned() {
+                            Some(origin) => self.playlist.replay_origin(&cycle, origin),
+                            None => self.playlist.play_from(&cycle, 0),
+                        }
                     }
-                    None => None,
+                    None => {
+                        self.playlist.end_origin();
+                        None
+                    }
                 };
                 match next {
                     Some(hit) => self.send_play(hit),
@@ -1760,8 +1966,10 @@ impl State {
         !self.booted
             || self.searching
             || self.playlist.is_loading()
+            || self.pending_origin.is_some()
             || self.page_loading()
             || self.background_prep_busy
+            || playlist_pages::working(self)
     }
 
     /// True while something on screen is still moving, so the host keeps presenting frames.
@@ -1798,9 +2006,21 @@ impl State {
             self.set_lyrics_open(true);
             return;
         }
+        // `playlist` opens the first playlist's page, and `editor` the editor for a new one.
+        if name == "playlist" {
+            if let Some(id) = self.playlists.list().first().map(|p| p.id.clone()) {
+                self.apply(Action::Open(Detail::Playlist(id)));
+            }
+            return;
+        }
+        if name == "editor" {
+            playlist_pages::open_new(self, None);
+            return;
+        }
         let tab = match name {
             "library" => Tab::Library,
             "queue" => Tab::Queue,
+            "playlists" => Tab::Playlists,
             _ => Tab::Library,
         };
         self.apply(Action::Tab(tab));
@@ -1985,6 +2205,16 @@ impl State {
         match std::env::var("V1_SHOT_TAB").as_deref() {
             Ok("library") => self.tab = Tab::Library,
             Ok("queue") => self.tab = Tab::Queue,
+            Ok("playlists") => {
+                self.tab = Tab::Playlists;
+                self.results.clear();
+                self.top = None;
+                self.result_artists.clear();
+                self.result_albums.clear();
+                self.results_query.clear();
+                self.query.clear();
+                self.query_seen.clear();
+            }
             Ok("settings") => {
                 self.tab = Tab::Settings;
                 self.results.clear();
@@ -2033,7 +2263,16 @@ impl State {
         match std::env::var("V1_SHOT_PAGE").as_deref() {
             Ok("artist") => self.show_demo_detail(Detail::Artist("demo-artist".to_owned())),
             Ok("album") => self.show_demo_detail(Detail::Album("demo-album".to_owned())),
+            // The first of the listener's playlists, as it is on disk.
+            Ok("playlist") => {
+                if let Some(id) = self.playlists.list().first().map(|p| p.id.clone()) {
+                    self.pages.open(Detail::Playlist(id));
+                }
+            }
             _ => {}
+        }
+        if std::env::var_os("V1_SHOT_EDITOR").is_some() {
+            playlist_pages::open_new(self, None);
         }
         // `V1_SHOT_LYRICS=synced|plain|...` stands in lyrics for the demo track, to check the layout.
         if let Ok(kind) = std::env::var("V1_SHOT_LYRICS") {
@@ -2090,6 +2329,8 @@ impl State {
                     }),
                 );
             }
+            // A playlist is the listener's own, and is never a demo.
+            Detail::Playlist(_) => {}
         }
         self.pages.open(detail);
     }
@@ -2221,6 +2462,75 @@ impl State {
         self.pump_radio();
     }
 
+    /// Play an album or one of the listener's playlists from its first song, queueing the rest in
+    /// their existing order. When it is already the source of playback, its button pauses or
+    /// resumes that run instead. An unloaded album is fetched first and starts when it arrives.
+    fn play_origin(&mut self, origin: Origin) {
+        if self.playlist.origin() == Some(&origin) {
+            if self.playlist.is_loading() {
+                return;
+            }
+            if self.now.is_some() {
+                self.toggle_playback();
+                return;
+            }
+        }
+        if self.pending_origin.as_ref() == Some(&origin) {
+            return;
+        }
+        self.pending_origin = None;
+        let tracks = match &origin {
+            Origin::Album(id) => {
+                let fetched = match self.albums.get(id) {
+                    Some(Loaded::Ready(page)) => Some(page.tracks.clone()),
+                    _ => None,
+                };
+                fetched
+                    .filter(|tracks| !tracks.is_empty())
+                    .or_else(|| {
+                        self.library
+                            .album_page(id)
+                            .filter(|page| !page.tracks.is_empty())
+                            .map(|page| page.tracks.clone())
+                    })
+                    .unwrap_or_default()
+            }
+            Origin::Playlist(id) => self
+                .playlists
+                .get(id)
+                .map(|rec| rec.songs.clone())
+                .unwrap_or_default(),
+        };
+        if tracks.is_empty() {
+            // Album cards elsewhere in the app know which album they are but not its songs yet.
+            // Ask for it and remember what the answer is for; the button shows its spinner meantime.
+            if let Origin::Album(id) = &origin {
+                let id = id.clone();
+                self.pending_origin = Some(origin);
+                if !matches!(self.albums.get(&id), Some(Loaded::Loading)) {
+                    self.albums.insert(id.clone(), Loaded::Loading);
+                    let _ = self.backend.commands.send(Command::Album(id));
+                }
+            }
+            return;
+        }
+        self.begin_origin(origin, tracks);
+    }
+
+    /// Replace the queue with a parent collection's songs and start its first one immediately.
+    /// The parent's button then follows this run (loading, playing, paused) until another pick.
+    fn begin_origin(&mut self, origin: Origin, tracks: Vec<yt_client::SongHit>) {
+        if tracks.is_empty() {
+            return;
+        }
+        self.cycle.clear();
+        // A parent plays from beginning to end in order; setting shuffle later still shuffles it.
+        self.playlist.shuffle = false;
+        if let Some(hit) = self.playlist.play_from_as(&tracks, 0, Some(origin)) {
+            self.send_play(hit);
+        }
+    }
+
     /// A press on the song that is already up: pause or resume it, rather than starting it over.
     /// A press on the song that is still loading is ignored, as its own load is already under way.
     /// Returns whether the press was taken care of here.
@@ -2255,6 +2565,8 @@ impl State {
     }
 
     fn send_play(&mut self, hit: yt_client::SongHit) {
+        // Any explicit playback pick supersedes an album that was only waiting to be fetched.
+        self.pending_origin = None;
         // The song that was playing is no longer the active one: it fades out now, and the new
         // song takes over when it opens.
         if let Some(track) = self.now.as_mut() {
@@ -2532,6 +2844,8 @@ impl State {
                     let _ = self.backend.commands.send(Command::Album(id.clone()));
                 }
             }
+            // A playlist is on this device already: there is nothing to fetch.
+            Detail::Playlist(_) => {}
         }
     }
 
@@ -2563,6 +2877,11 @@ impl State {
                 Some(Loaded::Ready(page)) => page.tracks.clone(),
                 _ => Vec::new(),
             },
+            Some(Detail::Playlist(id)) => self
+                .playlists
+                .get(id)
+                .map(|rec| rec.songs.clone())
+                .unwrap_or_default(),
             None => Vec::new(),
         }
     }
@@ -2626,16 +2945,140 @@ impl State {
     }
 
     fn apply(&mut self, action: Action) {
+        self.apply_action(action);
+    }
+
+    fn apply_action(&mut self, action: Action) {
         // What an action changes is drawn on the next frame, which the host has to be asked for: the
         // frame that asked for it was already built.
         self.animating = true;
+        // Moving away from a playlist's page leaves an unfinished inline rename behind.
+        if matches!(
+            &action,
+            Action::Tab(_) | Action::Open(_) | Action::Back | Action::PageBack
+        ) {
+            self.playlist_rename = None;
+        }
         // A song picked from the results counts as clicking into them.
         if matches!(action, Action::Play(_)) && self.pages.top.is_none() && !self.lyrics_open {
             self.results_clicked = true;
         }
         match action {
             Action::Window(request) => self.window_requests.push(request),
-            Action::OpenMenu(menu) => self.menu = Some(menu),
+            Action::OpenMenu(menu) => {
+                self.playlist_menu = None;
+                self.new_playlist_menu = false;
+                self.playlist_rename = None;
+                self.menu = Some(menu);
+            }
+            Action::OpenPlaylistMenu(menu) => {
+                self.menu = None;
+                self.new_playlist_menu = false;
+                self.playlist_rename = None;
+                self.playlist_menu = Some(menu);
+            }
+            Action::OpenNewPlaylistMenu => {
+                self.menu = None;
+                self.playlist_menu = None;
+                self.playlist_rename = None;
+                self.new_playlist_menu = true;
+            }
+            Action::ExportPlaylist(id) => {
+                if let Some(rec) = self.playlists.get(&id).cloned() {
+                    let chosen = rfd::FileDialog::new()
+                        .set_title("Export playlist")
+                        .add_filter("V1 Playlist", &[playlists::ARCHIVE_EXT])
+                        .set_file_name(playlists::archive_file_name(&rec.name))
+                        .save_file();
+                    if let Some(path) = chosen {
+                        match playlists::export_archive(&rec, self.playlists.dir())
+                            .and_then(|bytes| playlists::write_atomic(&path, &bytes))
+                        {
+                            Ok(()) => {
+                                self.status = format!("Exported “{}”", rec.name);
+                            }
+                            Err(error) => {
+                                self.status = format!("Could not export the playlist: {error}")
+                            }
+                        }
+                    }
+                }
+            }
+            Action::ImportPlaylist => {
+                let chosen = rfd::FileDialog::new()
+                    .set_title("Import playlist")
+                    .add_filter("V1 Playlist", &[playlists::ARCHIVE_EXT])
+                    .pick_file();
+                if let Some(path) = chosen {
+                    self.import_archive_file(&path);
+                }
+            }
+            Action::OpenPlaylistEditor { song } => {
+                playlist_pages::open_new(self, song);
+            }
+            Action::BeginPlaylistRename(id) => {
+                if let Some(rec) = self.playlists.get(&id) {
+                    self.playlist_rename = Some(playlist_pages::Rename {
+                        id,
+                        text: crate::playlists::clean_title(&rec.name),
+                        focus: true,
+                        closing: false,
+                        committed: false,
+                        by_check: false,
+                        confirm_at: 0.0,
+                        confirm_color: theme::accent(),
+                    });
+                }
+            }
+            Action::CommitPlaylistRename => {
+                if let Some(edit) = self.playlist_rename.as_mut().filter(|edit| !edit.closing) {
+                    let name = crate::playlists::clean_title(&edit.text);
+                    if name.is_empty() {
+                        // Confirming cannot save an empty name. End the edit cleanly, restoring the
+                        // stored name, rather than stranding a blurred field on the page.
+                        edit.closing = true;
+                        edit.focus = false;
+                        edit.committed = false;
+                    } else {
+                        self.playlists.rename(&edit.id, &name);
+                        // Keep the final text as the ghost that fades back into the fixed name, so
+                        // trimming or typing never causes a visible content swap on exit.
+                        edit.text = name;
+                        edit.closing = true;
+                        edit.focus = false;
+                        edit.committed = true;
+                    }
+                }
+            }
+            Action::PickPlaylistThumbnail(id) => {
+                playlist_pages::pick_thumbnail(self, &id);
+            }
+            Action::EnqueuePlaylist(id) => {
+                self.playlist_menu = None;
+                if let Some(rec) = self.playlists.get(&id) {
+                    for hit in &rec.songs {
+                        self.playlist.enqueue(hit.clone());
+                    }
+                }
+            }
+            Action::SetPinned { id, pinned } => {
+                self.playlists.set_pinned(&id, pinned);
+                self.playlist_menu = None;
+            }
+            Action::DeletePlaylist(id) => {
+                self.settings.confirm_dialog = None;
+                playlist_pages::delete(self, &id);
+            }
+            Action::AddToPlaylist { id, hit } => {
+                self.playlists.add_song(&id, hit);
+                self.menu = None;
+            }
+            Action::RemovePlaylistSong { id, index } => {
+                self.playlists.remove_song(&id, index);
+            }
+            Action::ReorderPlaylistSong { id, from, to } => {
+                self.playlists.move_song(&id, from, to);
+            }
             Action::Enqueue(hit) => self.playlist.enqueue(hit),
             Action::Search => {
                 if !self.query.trim().is_empty() {
@@ -2686,12 +3129,20 @@ impl State {
                         return;
                     }
                 }
+                // Picking a row from an album or playlist plays it as that page's run; an artist
+                // page's song rows (and other lists) are not a parent play-button source.
+                let origin = match &self.pages.top {
+                    Some(Detail::Album(id)) => Some(Origin::Album(id.clone())),
+                    Some(Detail::Playlist(id)) => Some(Origin::Playlist(id.clone())),
+                    _ => None,
+                };
                 self.cycle.clear();
-                if let Some(hit) = self.playlist.play_from(&tracks, index) {
+                if let Some(hit) = self.playlist.play_from_as(&tracks, index, origin) {
                     self.send_play(hit);
                 }
             }
             Action::ToggleRadio(id) => self.toggle_radio(&id),
+            Action::PlayOrigin(origin) => self.play_origin(origin),
             Action::PlayTop => self.play_top(),
             Action::SaveSong(hit) => {
                 let now = Instant::now();
@@ -3064,8 +3515,27 @@ mod tests {
     use super::clock;
     use super::{
         background_prep_failure_updates_global_error, background_theme_target_is_current,
-        bars_shown, BackgroundPrepTarget, BAR_LINGER, SEARCH_CLOSE_RATE, SEARCH_OPEN_RATE,
+        bars_shown, route_wheel, BackgroundPrepTarget, BAR_LINGER, SEARCH_CLOSE_RATE,
+        SEARCH_OPEN_RATE,
     };
+
+    #[test]
+    fn the_crop_menu_gets_the_wheel_and_the_page_under_it_does_not() {
+        let mut input = dream::ui::widgets::UiInput {
+            wheel: 120.0,
+            wheel_precise: 2.5,
+            ..Default::default()
+        };
+        assert_eq!(route_wheel(&mut input, true), 122.5);
+        assert_eq!((input.wheel, input.wheel_precise), (0.0, 0.0));
+
+        let mut input = dream::ui::widgets::UiInput {
+            wheel: 120.0,
+            ..Default::default()
+        };
+        assert_eq!(route_wheel(&mut input, false), 120.0);
+        assert_eq!(input.wheel, 120.0);
+    }
 
     #[test]
     fn repeat_button_cycles_off_queue_one() {
@@ -3304,6 +3774,17 @@ fn bars_shown(now: Instant, last: Option<Instant>, hot: bool, scrolling: bool) -
     scrolling || hot || last.is_some_and(|at| since(now, at) < BAR_LINGER)
 }
 
+/// Take the wheel for the playlist editor when one is open, before the UI is given its (cleared)
+/// input, so the picture zooms and the page underneath stays still.
+fn route_wheel(input: &mut UiInput, editor_open: bool) -> f32 {
+    let wheel = input.wheel + input.wheel_precise;
+    if editor_open {
+        input.wheel = 0.0;
+        input.wheel_precise = 0.0;
+    }
+    wheel
+}
+
 /// Build one frame. The caller owns the renderer; this only produces geometry.
 ///
 /// `width` and `height` are in logical units; `scale` is device pixels per logical unit (the
@@ -3331,10 +3812,22 @@ pub fn build(
         state.lyrics_follow.reader = false;
         state.lyrics_follow.scrolled_at = None;
     }
+    // The editor takes the wheel for zooming its picture, so the page under it does not scroll.
+    let editor_wheel = route_wheel(&mut input, state.playlist_editor.is_some());
     let dt = input.dt;
     let mut actions: Vec<Action> = Vec::new();
 
     let submitted = std::mem::take(&mut state.submit);
+    // Enter while the inline playlist name is being edited confirms that name, just like its check
+    // button. It belongs to the rename, not to the search query, so it does not start a search.
+    let rename_submitted = submitted
+        && state
+            .playlist_rename
+            .as_ref()
+            .is_some_and(|rename| !rename.closing);
+    if rename_submitted {
+        actions.push(Action::CommitPlaylistRename);
+    }
     if std::mem::take(&mut state.toggle_request) {
         actions.push(Action::Toggle);
     }
@@ -3354,7 +3847,7 @@ pub fn build(
         state.edited_at = now;
         state.query_dirty = true;
     }
-    if submitted && !state.query.trim().is_empty() {
+    if submitted && !rename_submitted && !state.query.trim().is_empty() {
         state.query_dirty = false;
         actions.push(Action::Search);
     } else if state.query_dirty && since(now, state.edited_at) > 0.45 {
@@ -3367,7 +3860,7 @@ pub fn build(
     // Nothing is installed into the UI per frame: `Ui::new` already starts on the dark theme these
     // widgets want, and every colour here is read from `crate::theme`'s own palette.
     let mut anims = std::mem::take(&mut state.anims);
-    let gpu = std::mem::take(&mut state.gpu);
+    let mut gpu = std::mem::take(&mut state.gpu);
     anims.begin(dt);
 
     // Wheel input over the lyric page is the reader taking it over (see `LyricsFollow`). Read it
@@ -3382,19 +3875,56 @@ pub fn build(
         Some(menu) => track_menu_entries(state, menu),
         None => Vec::new(),
     };
-    let mut left_dismissed = false;
-    if let Some(rect) = state
+    let playlist_entries = match state.playlist_menu.as_ref() {
+        Some(menu) => playlist_pages::menu_entries(state, menu),
+        None => Vec::new(),
+    };
+    // Both menus close on a scroll, and on a press outside them. A right press outside closes one and
+    // then reaches the page, so right-clicking another row opens its menu. A left press outside only
+    // closes it: it is used up here, so it does not also press what is underneath.
+    let track_rect = state
         .menu
         .as_ref()
-        .map(|menu| menu_rect(menu, menu_entries.len(), width, height))
-    {
-        let inside = rect.contains(pointer.pos);
-        if !inside && (pointer.pressed || pointer.secondary || wheel != 0.0) {
-            left_dismissed = pointer.pressed;
+        .map(|menu| menu_rect(menu.at, menu_entries.len(), width, height));
+    let playlist_rect = state
+        .playlist_menu
+        .as_ref()
+        .map(|menu| menu_rect(menu.at, playlist_entries.len(), width, height));
+    let new_playlist_rect = state
+        .new_playlist_menu
+        .then_some(playlist_pages::new_menu_rect(width, height));
+    state.editor_veil_closed = false;
+    let mut left_dismissed = false;
+    if let Some(rect) = track_rect {
+        if !rect.contains(pointer.pos) && (pointer.pressed || pointer.secondary || wheel != 0.0) {
+            left_dismissed |= pointer.pressed;
             state.menu = None;
         }
     }
+    if let Some(rect) = playlist_rect {
+        if !rect.contains(pointer.pos) && (pointer.pressed || pointer.secondary || wheel != 0.0) {
+            left_dismissed |= pointer.pressed;
+            state.playlist_menu = None;
+        }
+    }
+    if let Some(rect) = new_playlist_rect {
+        if !rect.contains(pointer.pos) && (pointer.pressed || pointer.secondary || wheel != 0.0) {
+            left_dismissed |= pointer.pressed || pointer.secondary;
+            state.new_playlist_menu = false;
+        }
+    }
+    // A menu owns every pixel it covers, including where it overlaps the sidebar, player bar or
+    // caption buttons. A left press outside dismisses it without falling through to whatever was
+    // under the press either. (A right press outside still reaches a row to open that row's menu.)
+    let menu_swallowing = left_dismissed
+        || track_rect.is_some_and(|rect| rect.contains(pointer.pos))
+        || playlist_rect.is_some_and(|rect| rect.contains(pointer.pos))
+        || new_playlist_rect.is_some_and(|rect| rect.contains(pointer.pos));
 
+    if state.modal_open() {
+        input.wheel = 0.0;
+        input.wheel_precise = 0.0;
+    }
     ui.begin(input, (width, height));
     ui.set_focus_rings(false);
     ui.rect(Rect::new(0.0, 0.0, width, height), theme::bg());
@@ -3421,7 +3951,7 @@ pub fn build(
         theme::CAPTION_BTN_W * 3.0,
         theme::CAPTION_H,
     );
-    if state.lyrics_open && wheel != 0.0 && main.contains(pointer.pos) {
+    if state.lyrics_open && wheel != 0.0 && !state.modal_open() && main.contains(pointer.pos) {
         state.lyrics_follow.reader = true;
         state.lyrics_follow.scrolled_at = Some(now);
     }
@@ -3577,7 +4107,16 @@ pub fn build(
     } else {
         SEARCH_CLOSE_RATE
     };
-    let back_t = anims.toggle("back", 0, back_wanted, back_stiffness);
+    // Leaving for a state or page where the bar is hidden must be a straight vertical exit too.
+    // Keep the horizontal layout (the back button's shave) exactly as it was while the bar rises
+    // away; a changed target is snapped once it is hidden, ready for the next entrance.
+    let back_t = if wanted || was_hidden {
+        anims.toggle("back", 0, back_wanted, back_stiffness)
+    } else {
+        anims
+            .value("back", 0)
+            .unwrap_or(if back_wanted { 1.0 } else { 0.0 })
+    };
     let shave = BACK_STEP * back_t;
     let search = Rect::new(
         (search_x + shave).round(),
@@ -3592,8 +4131,12 @@ pub fn build(
             || (back_visible && back.contains(pointer.pos)));
     let over_caption = !theater && caption.contains(pointer.pos);
 
-    // The spinner turns while a song or detail page loads.
-    let spinner_active = state.playlist.is_loading() || state.page_loading();
+    // The spinner turns while a song or detail page loads, or while the crop menu prepares its
+    // preview. The latter also keeps the host at a motion frame pace until the picture arrives.
+    let spinner_active = state.playlist.is_loading()
+        || state.pending_origin.is_some()
+        || state.page_loading()
+        || playlist_pages::editor_spinner(state, &gpu);
     if spinner_active {
         state.spin = (state.spin + anims.dt() * SPINNER_TURN) % std::f32::consts::TAU;
     }
@@ -3611,14 +4154,18 @@ pub fn build(
     }
     // While the track menu is open, the page under it takes no presses, and a press outside it (which
     // closes it, above) takes none either.
-    if let Some(menu) = state.menu.as_ref() {
-        covers.push(menu_rect(menu, menu_entries.len(), width, height));
+    if let Some(rect) = track_rect {
+        covers.push(rect);
+    }
+    if let Some(rect) = playlist_rect {
+        covers.push(rect);
     }
     if left_dismissed {
         covers.push(Rect::new(0.0, 0.0, width, height));
     }
-    // The download confirmation and colour picker cover the window: nothing beneath them takes a press.
-    if state.settings.confirm_dialog.is_some() || state.settings.color_picker.is_some() {
+    // The confirmations, the colour picker and the playlist editor cover the window: nothing beneath
+    // them takes a press.
+    if state.modal_open() {
         covers.push(Rect::new(0.0, 0.0, width, height));
     }
 
@@ -3635,6 +4182,7 @@ pub fn build(
         queue_drag: state.queue_drag,
         wanted_icons: Vec::new(),
         wanted_covers: Vec::new(),
+        wanted_clips: Vec::new(),
         wanted_meta: Vec::new(),
         touched: std::cell::Cell::new(false),
         covering: true,
@@ -3659,13 +4207,18 @@ pub fn build(
     // Over the caption buttons, everything beneath them ignores the pointer, the page included.
     // The confirmation dialog does the same to everything it covers: only its own buttons are
     // live while it is up.
-    cx.blocked = over_caption
-        || state.settings.confirm_dialog.is_some()
-        || state.settings.color_picker.is_some();
+    cx.blocked = over_caption || state.modal_open() || menu_swallowing;
     if sidebar_w > 0.001 {
         cx.blocked |= theater;
         cx.clip(Rect::new(0.0, 0.0, sidebar_w, body_h));
-        draw_sidebar(&mut cx, state, sidebar, open_t, &mut actions);
+        draw_sidebar(
+            &mut cx,
+            state,
+            track.as_ref(),
+            sidebar,
+            open_t,
+            &mut actions,
+        );
         cx.unclip();
         // The join extends to the right of the sidebar, outside its content clip.
         let panel_alpha = ui_panel_alpha(state);
@@ -3679,7 +4232,7 @@ pub fn build(
         draw_back(&mut cx, back, back_t, &mut actions);
     }
     draw_bar(&mut cx, state, track.as_ref(), bar, &mut actions);
-    cx.blocked = false;
+    cx.blocked = menu_swallowing || state.modal_open();
     if !theater {
         draw_caption(&mut cx, caption, state.fullscreen, &mut actions);
     }
@@ -3687,9 +4240,7 @@ pub fn build(
     cx.draw().set_layer(page_layer);
 
     if state.lyrics_open {
-        cx.blocked = state.menu.is_some()
-            || state.settings.confirm_dialog.is_some()
-            || state.settings.color_picker.is_some();
+        cx.blocked = state.menu.is_some() || state.playlist_menu.is_some() || state.modal_open();
         let hit = Rect::new(main.x + 16.0, 16.0, 32.0, 32.0);
         let hot = hit.contains(pointer.pos);
         let shown = !theater || hot;
@@ -3723,11 +4274,23 @@ pub fn build(
     }
     // The track menu sits over everything, the caption buttons included.
     draw_track_menu(&mut cx, state, &menu_entries, width, height, &mut actions);
+    playlist_pages::draw_menu(
+        &mut cx,
+        state,
+        &playlist_entries,
+        width,
+        height,
+        &mut actions,
+    );
+    playlist_pages::draw_new_menu(&mut cx, state, width, height, &mut actions);
     if state.settings.color_picker.is_some() {
         draw_color_picker(&mut cx, state, width, height);
     }
     if let Some(dialog) = state.settings.confirm_dialog.as_ref() {
         draw_confirm_dialog(&mut cx, dialog, width, height, &mut actions);
+    }
+    if state.playlist_editor.is_some() {
+        playlist_pages::draw_editor(&mut cx, state, width, height, editor_wheel);
     }
 
     // A press on empty space in the top strip grabs the window. Anything that took the press (a
@@ -3737,11 +4300,11 @@ pub fn build(
         && cx.pointer.pos.1 < theme::TOP_H
         && !cx.touched.get()
         && !left_dismissed
+        && !state.editor_veil_closed
         && !search.contains(cx.pointer.pos)
         && !back.contains(cx.pointer.pos)
         && !caption.contains(cx.pointer.pos)
-        && state.settings.confirm_dialog.is_none()
-        && state.settings.color_picker.is_none()
+        && !state.modal_open()
     {
         actions.push(Action::Window(WindowRequest::Drag));
     }
@@ -3751,6 +4314,7 @@ pub fn build(
     state.queue_drag = cx.queue_drag;
     let wanted_icons = std::mem::take(&mut cx.wanted_icons);
     let wanted_covers = std::mem::take(&mut cx.wanted_covers);
+    let wanted_clips = std::mem::take(&mut cx.wanted_clips);
     let wanted_meta = std::mem::take(&mut cx.wanted_meta);
     // A scroll glide in flight (the lyric page centring on its line) keeps the host presenting too.
     let scrolling = ui.animating();
@@ -3774,6 +4338,7 @@ pub fn build(
         || loading
         || state.fading;
     state.anims = anims;
+    gpu.want_clips(wanted_clips);
     state.gpu = gpu;
     state.gpu.wanted_icons.extend(wanted_icons);
     for url in wanted_covers {
@@ -3815,7 +4380,14 @@ fn draw_join_crescent(cx: &mut Cx, sidebar: Rect, panel_alpha: f32) {
     }
 }
 
-fn draw_sidebar(cx: &mut Cx, state: &State, rect: Rect, open_t: f32, actions: &mut Vec<Action>) {
+fn draw_sidebar(
+    cx: &mut Cx,
+    state: &State,
+    track: Option<&TrackView>,
+    rect: Rect,
+    open_t: f32,
+    actions: &mut Vec<Action>,
+) {
     if cx.gpu.background.is_some() {
         cx.draw().backdrop_rect(rect, Color::WHITE);
         cx.draw()
@@ -3875,10 +4447,13 @@ fn draw_sidebar(cx: &mut Cx, state: &State, rect: Rect, open_t: f32, actions: &m
     for (index, tab) in Tab::ALL.iter().copied().enumerate() {
         let item = Rect::new(rect.x + 12.0, top + index as f32 * pitch, item_w, item_h);
         let selected = on_tab && tab == state.tab;
-        if sidebar_item(cx, item, tab, selected, label_a, index as u32) {
+        if sidebar_item(cx, item, tab, selected, label_a) {
             actions.push(Action::Tab(tab));
         }
     }
+    // The pinned playlists come straight after the tabs, as shortcuts of their own.
+    let pinned_top = top + Tab::ALL.len() as f32 * pitch + 8.0;
+    playlist_pages::draw_pinned(cx, state, track, rect, pinned_top, label_a, actions);
     // Update sits just above Settings, and only exists while a verified setup is waiting.
     if state.update.available {
         let item = Rect::new(rect.x + 12.0, rect.h - 88.0, item_w, item_h);
@@ -3889,7 +4464,7 @@ fn draw_sidebar(cx: &mut Cx, state: &State, rect: Rect, open_t: f32, actions: &m
     // Settings lives at the foot of the sidebar, above the player bar, away from the destinations.
     let item = Rect::new(rect.x + 12.0, rect.h - 48.0, item_w, item_h);
     let selected = on_tab && state.tab == Tab::Settings;
-    if sidebar_item(cx, item, Tab::Settings, selected, label_a, 2) {
+    if sidebar_item(cx, item, Tab::Settings, selected, label_a) {
         actions.push(Action::Tab(Tab::Settings));
     }
 }
@@ -3927,10 +4502,12 @@ fn sidebar_update_item(cx: &mut Cx, item: Rect, label_a: f32) -> bool {
 
 /// One sidebar destination: a pill when chosen, a wash under the pointer, the icon fixed at x = 34
 /// so it never moves while the sidebar folds. Returns whether it was pressed.
-fn sidebar_item(cx: &mut Cx, item: Rect, tab: Tab, selected: bool, label_a: f32, key: u32) -> bool {
+fn sidebar_item(cx: &mut Cx, item: Rect, tab: Tab, selected: bool, label_a: f32) -> bool {
     let has_bg = cx.gpu.background.is_some();
     let hover = cx.over_clickable(item);
-    let hv = cx.anims.toggle("tab_hv", key, hover, rate::SNAP);
+    let hv = cx
+        .anims
+        .toggle("tab_hv", tab.hover_key(), hover, rate::SNAP);
     if selected {
         let fill = if has_bg {
             fade(theme::panel_select(), 0.72)
@@ -4193,6 +4770,7 @@ fn page(
 
     match state.tab {
         Tab::Library => collection_page(cx, state, track, main, view, actions),
+        Tab::Playlists => playlist_pages::playlists_page(cx, state, track, view, actions),
         Tab::Settings => settings_page(cx, state, view, actions),
         Tab::Queue => {
             if state.playlist.queue.is_empty() {
@@ -4201,7 +4779,7 @@ fn page(
                     main,
                     Icon::Menu,
                     "Nothing in the queue",
-                    "Songs you add to the queue, and the rest of an album or playlist you play, show up here.",
+                    "Anything added to the queue will show up here.",
                 );
             } else {
                 // Queue rows are always fully shown: no stagger on tab switch.
@@ -4379,6 +4957,7 @@ fn collection_list(
                 f32::INFINITY,
                 true,
                 false,
+                None,
                 Action::PlayLibrary,
                 first,
                 actions,
@@ -4430,6 +5009,8 @@ fn collection_list(
                 let ty = body.y + content_top + (k / columns) as f32 * step;
                 media_tile(
                     cx,
+                    state,
+                    track,
                     view,
                     actions,
                     (tx, ty),
@@ -5206,6 +5787,7 @@ fn track_list(
         age,
         true,
         queued,
+        None,
         play,
         0,
         actions,
@@ -5236,11 +5818,14 @@ fn track_rows(
     age: f32,
     covers: bool,
     queued: bool,
+    playlist: Option<&str>,
     play: fn(usize) -> Action,
     first: usize,
     actions: &mut Vec<Action>,
 ) {
     let playing_id = track.map(|track| track.video_id.as_str());
+    let is_playlist = playlist.is_some();
+    let reorderable = queued || is_playlist;
     // A row wide enough for a column of albums gives the album one; one with no album to show uses
     // the whole width for its names.
     let columns = view.w > 760.0;
@@ -5248,19 +5833,42 @@ fn track_rows(
 
     // A queue row is moved by its handle. Letting go ends the drag and asks for the move to the
     // place the row was last over, so the list lands where the reader left it.
-    if queued {
-        if let Some(done) = cx.queue_drag.filter(|_| !cx.pointer.down) {
+    if !cx.pointer.down
+        && cx
+            .queue_drag
+            .is_some_and(|drag| reorderable && drag.playlist != is_playlist)
+    {
+        // A drag belongs to the list it started on. Once released elsewhere it cannot complete.
+        cx.queue_drag = None;
+    }
+    if reorderable {
+        if let Some(done) = cx
+            .queue_drag
+            .filter(|drag| !cx.pointer.down && drag.playlist == is_playlist)
+        {
             cx.queue_drag = None;
             if done.to != done.from {
-                actions.push(Action::MoveQueued {
-                    from: done.from,
-                    to: done.to,
-                });
+                if let Some(id) = playlist {
+                    actions.push(Action::ReorderPlaylistSong {
+                        id: id.to_owned(),
+                        from: done.from,
+                        to: done.to,
+                    });
+                } else {
+                    actions.push(Action::MoveQueued {
+                        from: done.from,
+                        to: done.to,
+                    });
+                }
             }
         }
     }
     // While the drag is on, the dragged row follows the pointer and records where it would land.
-    let mut drag = if queued { cx.queue_drag } else { None };
+    let mut drag = if reorderable {
+        cx.queue_drag.filter(|drag| drag.playlist == is_playlist)
+    } else {
+        None
+    };
     if let Some(current) = drag.as_mut() {
         let row_top = cx.pointer.pos.1 - current.grab;
         let last = rows.len().saturating_sub(1);
@@ -5325,7 +5933,7 @@ fn track_rows(
 
         // Cover, with the play glyph (hovered) or the equalizer (playing) over it. A list that
         // already has one cover at its head leaves the columns out, and the names start there.
-        let handle_w = if queued { HANDLE_W } else { 0.0 };
+        let handle_w = if reorderable { HANDLE_W } else { 0.0 };
         let cover_w = if covers { 44.0 } else { 0.0 };
         let cover = Rect::new(pill.x + 8.0 + handle_w, pill.y + 6.0, cover_w, 44.0);
         if covers {
@@ -5343,22 +5951,31 @@ fn track_rows(
             TRASH_R * 2.0,
             TRASH_R * 2.0,
         );
-        if queued {
+        if reorderable {
             let handle = Rect::new(pill.x, pill.y, HANDLE_W, pill.h);
             let grip_hover = pointer_in_view && cx.over_clickable(handle);
-            let gv = cx.anims.toggle("queue_grip", key, grip_hover, rate::SNAP);
+            let grip_anim = if is_playlist {
+                "playlist_grip"
+            } else {
+                "queue_grip"
+            };
+            let gv = cx.anims.toggle(grip_anim, key, grip_hover, rate::SNAP);
             let grip = mix(mix(theme::faint(), theme::muted(), hv), theme::fg(), gv);
             let grip_center = (handle.x + handle.w * 0.5, handle.y + handle.h * 0.5);
             cx.icon(Icon::GripVertical, grip_center, 16.0, fade(grip, a));
             handle_pressed = pointer_in_view && cx.clicked(handle);
             if handle_pressed && cx.queue_drag.is_none() {
                 cx.queue_drag = Some(QueueDrag {
+                    playlist: is_playlist,
                     from: i,
                     to: i,
                     grab: cx.pointer.pos.1 - y0,
                 });
             }
-
+        }
+        if queued {
+            // Only the queue has a remove control at the end of each row; a playlist removes
+            // through its song menu and offers just the grip while here.
             let trash_hover = pointer_in_view && cx.over_clickable(trash);
             let tv = cx.anims.toggle("queue_trash", key, trash_hover, rate::SNAP);
             if tv > 0.002 {
@@ -5524,6 +6141,7 @@ fn track_rows(
             actions.push(Action::OpenMenu(TrackMenu {
                 hit: row.song(),
                 at: cx.pointer.pos,
+                pick: false,
             }));
         }
 
@@ -5663,7 +6281,7 @@ const MENU_MARGIN: f32 = 8.0;
 /// The menu is drawn above the bar, the sidebar and the caption buttons.
 const MENU_LAYER: i32 = 3;
 
-/// What a line of the track menu does when pressed.
+/// What a line of a menu does when pressed.
 enum MenuCommand {
     Album(String),
     Artist(String),
@@ -5673,12 +6291,42 @@ enum MenuCommand {
     Remove(usize),
     /// Add the song to the end of the queue.
     Add,
+    /// List the playlists to add the song to, in place of the menu's other lines.
+    Pick,
+    /// Add the song to the end of this playlist.
+    AddTo(String),
+    /// Make a new playlist with the song in it.
+    NewPlaylist,
+    /// Take the song out of the playlist on screen, at this place in it.
+    RemoveFromPlaylist {
+        id: String,
+        index: usize,
+    },
+    PlaylistQueue(String),
+    PlaylistPin(String, bool),
+    PlaylistExport(String),
+    /// Import a playlist, from the new-playlist tile's menu.
+    ImportPlaylist,
+    PlaylistDelete(String),
 }
 
-/// One line of the track menu.
+/// What a menu line shows at its leading edge, in place of the plain icon.
+enum MenuThumb {
+    /// The line's own icon.
+    Icon,
+    /// A blank grey tile, with no glyph: the placeholder a playlist with no picture shows in
+    /// its grid tile, on its page and in the sidebar pins alike.
+    Blank,
+    /// A playlist's own cover, set only for the add-to-playlist picker, where the picture
+    /// itself is what there is to choose between.
+    Cover(String),
+}
+
+/// One line of a menu.
 struct MenuEntry {
-    label: &'static str,
+    label: String,
     icon: Icon,
+    thumb: MenuThumb,
     command: MenuCommand,
 }
 
@@ -5686,13 +6334,18 @@ struct MenuEntry {
 /// moment is left out altogether: no album or artist is known for the song, or the page on screen
 /// already is that album or artist.
 fn track_menu_entries(state: &State, menu: &TrackMenu) -> Vec<MenuEntry> {
-    let on_screen = |detail: &Detail| state.pages.top.as_ref() == Some(detail);
     let mut entries = Vec::new();
+    if menu.pick {
+        playlist_pages::track_menu_playlist_entries(state, &menu.hit, true, &mut entries);
+        return entries;
+    }
+    let on_screen = |detail: &Detail| state.pages.top.as_ref() == Some(detail);
     if let Some(id) = &menu.hit.album_id {
         if !on_screen(&Detail::Album(id.clone())) {
             entries.push(MenuEntry {
-                label: "Go to album",
+                label: "Go to album".to_owned(),
                 icon: Icon::Disc,
+                thumb: MenuThumb::Icon,
                 command: MenuCommand::Album(id.clone()),
             });
         }
@@ -5700,22 +6353,25 @@ fn track_menu_entries(state: &State, menu: &TrackMenu) -> Vec<MenuEntry> {
     if let Some(id) = &menu.hit.artist_id {
         if !on_screen(&Detail::Artist(id.clone())) {
             entries.push(MenuEntry {
-                label: "Go to artist",
+                label: "Go to artist".to_owned(),
                 icon: Icon::User,
+                thumb: MenuThumb::Icon,
                 command: MenuCommand::Artist(id.clone()),
             });
         }
     }
     if state.library.song_saved(&menu.hit.video_id) {
         entries.push(MenuEntry {
-            label: "Unsave",
+            label: "Unsave".to_owned(),
             icon: Icon::Check,
+            thumb: MenuThumb::Icon,
             command: MenuCommand::Save,
         });
     } else {
         entries.push(MenuEntry {
-            label: "Save",
+            label: "Save".to_owned(),
             icon: Icon::Plus,
+            thumb: MenuThumb::Icon,
             command: MenuCommand::Save,
         });
     }
@@ -5726,44 +6382,33 @@ fn track_menu_entries(state: &State, menu: &TrackMenu) -> Vec<MenuEntry> {
         .position(|hit| hit.video_id == menu.hit.video_id)
     {
         Some(index) => entries.push(MenuEntry {
-            label: "Remove from queue",
+            label: "Remove from queue".to_owned(),
             icon: Icon::Trash2,
+            thumb: MenuThumb::Icon,
             command: MenuCommand::Remove(index),
         }),
         None => entries.push(MenuEntry {
-            label: "Add to queue",
+            label: "Add to queue".to_owned(),
             icon: Icon::ListMusic,
+            thumb: MenuThumb::Icon,
             command: MenuCommand::Add,
         }),
     }
+    playlist_pages::track_menu_playlist_entries(state, &menu.hit, false, &mut entries);
     entries
 }
 
-/// Where the track menu sits, with `rows` lines: its top-left corner at the pointer, pulled back inside
-/// the window if it would run off an edge.
-fn menu_rect(menu: &TrackMenu, rows: usize, width: f32, height: f32) -> Rect {
+/// Where a menu sits, with `rows` lines: its top-left corner at `at`, pulled back inside the window
+/// if it would run off an edge.
+fn menu_rect(at: P, rows: usize, width: f32, height: f32) -> Rect {
     let h = MENU_PAD * 2.0 + MENU_ITEM_H * rows as f32;
-    let x = menu.at.0.min(width - MENU_W - MENU_MARGIN).max(MENU_MARGIN);
-    let y = menu.at.1.min(height - h - MENU_MARGIN).max(MENU_MARGIN);
+    let x = at.0.min(width - MENU_W - MENU_MARGIN).max(MENU_MARGIN);
+    let y = at.1.min(height - h - MENU_MARGIN).max(MENU_MARGIN);
     Rect::new(x, y, MENU_W, h)
 }
 
-/// The track menu, drawn over the whole window and acting on its song. Saving keeps the menu open, so
-/// several songs can be saved in a row; every other line closes it.
-fn draw_track_menu(
-    cx: &mut Cx,
-    state: &mut State,
-    entries: &[MenuEntry],
-    width: f32,
-    height: f32,
-    actions: &mut Vec<Action>,
-) {
-    let Some(menu) = state.menu.clone() else {
-        return;
-    };
-    let rect = menu_rect(&menu, entries.len(), width, height);
-
-    let previous = cx.draw().set_layer(MENU_LAYER);
+/// The face of a menu: its lines, lit under the pointer. Returns the line pressed this frame.
+fn menu_face(cx: &mut Cx, rect: Rect, entries: &[MenuEntry]) -> Option<usize> {
     // A thin edge in a lighter tone, then the face inside it.
     cx.draw().round_rect(rect, 10.0, theme::track());
     cx.draw().round_rect(
@@ -5771,7 +6416,7 @@ fn draw_track_menu(
         9.0,
         theme::raised(),
     );
-
+    let mut picked = None;
     for (i, entry) in entries.iter().enumerate() {
         let row = Rect::new(
             rect.x + MENU_PAD,
@@ -5785,31 +6430,98 @@ fn draw_track_menu(
             cx.draw()
                 .round_rect(row, 7.0, mix(theme::raised(), theme::press(), hv));
         }
-        let ink = mix(theme::muted(), theme::fg(), hv);
-        cx.icon(entry.icon, (row.x + 18.0, row.y + row.h * 0.5), 16.0, ink);
+        // Deleting is drawn in the danger red, so it reads as the one thing not to press by mistake.
+        let ink = if matches!(entry.command, MenuCommand::PlaylistDelete(_)) {
+            theme::CLOSE_RED
+        } else {
+            mix(theme::muted(), theme::fg(), hv)
+        };
+        let thumb = Rect::new(row.x + 18.0 - 11.0, row.y + row.h * 0.5 - 11.0, 22.0, 22.0);
+        match &entry.thumb {
+            MenuThumb::Cover(url) => {
+                cx.cover(Some(url), thumb, 5.0, 1.0);
+            }
+            MenuThumb::Blank => {
+                cx.draw().round_rect(thumb, 5.0, theme::placeholder());
+            }
+            MenuThumb::Icon => {
+                cx.icon(entry.icon, (row.x + 18.0, row.y + row.h * 0.5), 16.0, ink);
+            }
+        }
         cx.text(
             Rect::new(row.x + 36.0, row.y, row.w - 44.0, row.h),
-            entry.label,
+            &entry.label,
             13.5,
             ink,
             Align::Left,
         );
-
         if cx.clicked(row) {
-            let (action, close) = match &entry.command {
-                MenuCommand::Album(id) => (Action::Open(Detail::Album(id.clone())), true),
-                MenuCommand::Artist(id) => (Action::Open(Detail::Artist(id.clone())), true),
-                MenuCommand::Save => (Action::SaveSong(menu.hit.clone()), false),
-                MenuCommand::Remove(index) => (Action::RemoveQueued(*index), true),
-                MenuCommand::Add => (Action::Enqueue(menu.hit.clone()), true),
-            };
-            actions.push(action);
-            if close {
-                state.menu = None;
-            }
+            picked = Some(i);
         }
     }
+    picked
+}
+/// The track menu, drawn over the whole window and acting on its song. Saving keeps the menu open, so
+/// several songs can be saved in a row; choosing a playlist to add to shows the playlists in its place.
+fn draw_track_menu(
+    cx: &mut Cx,
+    state: &mut State,
+    entries: &[MenuEntry],
+    width: f32,
+    height: f32,
+    actions: &mut Vec<Action>,
+) {
+    let Some(menu) = state.menu.clone() else {
+        return;
+    };
+    let rect = menu_rect(menu.at, entries.len(), width, height);
+    let previous = cx.draw().set_layer(MENU_LAYER);
+    let picked = menu_face(cx, rect, entries);
     cx.draw().set_layer(previous);
+    let Some(at) = picked else {
+        return;
+    };
+    let (action, close) = match &entries[at].command {
+        MenuCommand::Album(id) => (Some(Action::Open(Detail::Album(id.clone()))), true),
+        MenuCommand::Artist(id) => (Some(Action::Open(Detail::Artist(id.clone()))), true),
+        MenuCommand::Save => (Some(Action::SaveSong(menu.hit.clone())), false),
+        MenuCommand::Remove(index) => (Some(Action::RemoveQueued(*index)), true),
+        MenuCommand::Add => (Some(Action::Enqueue(menu.hit.clone())), true),
+        MenuCommand::Pick => {
+            if let Some(open) = state.menu.as_mut() {
+                open.pick = true;
+            }
+            (None, false)
+        }
+        MenuCommand::AddTo(id) => (
+            Some(Action::AddToPlaylist {
+                id: id.clone(),
+                hit: menu.hit.clone(),
+            }),
+            true,
+        ),
+        MenuCommand::NewPlaylist => (
+            Some(Action::OpenPlaylistEditor {
+                song: Some(menu.hit.clone()),
+            }),
+            true,
+        ),
+        MenuCommand::RemoveFromPlaylist { id, index } => (
+            Some(Action::RemovePlaylistSong {
+                id: id.clone(),
+                index: *index,
+            }),
+            true,
+        ),
+        // The playlist menu's lines are drawn and acted on by `playlist_pages`.
+        _ => (None, true),
+    };
+    if let Some(action) = action {
+        actions.push(action);
+    }
+    if close {
+        state.menu = None;
+    }
 }
 
 /// One piece of a row's text. Plain text stays muted. A link (`target` is set) brightens to `FG`
@@ -5938,13 +6650,14 @@ fn detail_scroll_id(detail: &Detail) -> String {
     match detail {
         Detail::Artist(id) => format!("artist:{id}"),
         Detail::Album(id) => format!("album:{id}"),
+        Detail::Playlist(id) => format!("playlist:{id}"),
     }
 }
 
 /// The page a link opened, in the space the results or the tab would fill.
 fn detail_page(
     cx: &mut Cx,
-    state: &State,
+    state: &mut State,
     track: Option<&TrackView>,
     detail: &Detail,
     main: Rect,
@@ -5958,6 +6671,7 @@ fn detail_page(
                 let radio_active = state.playlist.radio_is_for(id);
                 artist_page(
                     cx,
+                    state,
                     track,
                     page,
                     &state.lengths,
@@ -5971,12 +6685,22 @@ fn detail_page(
             Some(Loaded::Loading) | None => loading_page(cx, main),
         },
         Detail::Album(id) => match state.albums.get(id) {
-            Some(Loaded::Ready(page)) => {
-                album_page(cx, track, page, &state.lengths, &scroll_id, view, actions)
-            }
+            Some(Loaded::Ready(page)) => album_page(
+                cx,
+                state,
+                track,
+                page,
+                &state.lengths,
+                &scroll_id,
+                view,
+                actions,
+            ),
             Some(Loaded::Failed(message)) => failed_page(cx, main, message),
             Some(Loaded::Loading) | None => loading_page(cx, main),
         },
+        Detail::Playlist(id) => {
+            playlist_pages::playlist_page(cx, state, track, id, main, view, actions)
+        }
     }
 }
 
@@ -5988,6 +6712,7 @@ fn detail_is_loading(
     match detail {
         Some(Detail::Artist(id)) => matches!(artists.get(id), Some(Loaded::Loading) | None),
         Some(Detail::Album(id)) => matches!(albums.get(id), Some(Loaded::Loading) | None),
+        Some(Detail::Playlist(_)) => false,
         None => false,
     }
 }
@@ -6012,8 +6737,10 @@ fn section_heading(cx: &mut Cx, rect: Rect, text: &str) {
 }
 
 /// An artist's channel: the round picture and name, the songs, then each shelf of albums as a grid.
+#[allow(clippy::too_many_arguments)]
 fn artist_page(
     cx: &mut Cx,
+    state: &State,
     track: Option<&TrackView>,
     page: &ArtistPage,
     lengths: &HashMap<String, String>,
@@ -6053,8 +6780,10 @@ fn artist_page(
     cx.cover(page.thumbnail.as_deref(), picture, PICTURE * 0.5, 1.0);
     let name_x = picture.x + PICTURE + 28.0;
     let name_w = (body.x + body.w - 36.0 - name_x).max(40.0);
+    // Lifted a little above the picture's centre so the name keeps clear of the radio disc
+    // below it, which now shares the album and playlist pages' larger size.
     cx.text_fit(
-        Rect::new(name_x, picture.y + PICTURE * 0.5 - 20.0, name_w, 40.0),
+        Rect::new(name_x, picture.y + PICTURE * 0.5 - 28.0, name_w, 40.0),
         &page.name,
         30.0,
         theme::fg(),
@@ -6064,13 +6793,19 @@ fn artist_page(
     let pointer_in_view = cx.pointer_in(view);
     let has_radio =
         !page.songs.is_empty() || page.shelves.iter().any(|shelf| !shelf.albums.is_empty());
-    let action_y = picture.y + PICTURE - 20.0;
+    let action_y = picture.y + PICTURE - ORIGIN_PAGE_R;
 
     // Radio: the artist's whole discography, shuffled. It uses the bar's play disc, colours and
     // glyphs: the radio glyph when this artist's radio is not playing, then play/pause while it is
-    // (with the spinner while its song loads).
-    let radio_center = (name_x + 20.0, action_y);
-    let radio_rect = Rect::new(radio_center.0 - 20.0, radio_center.1 - 20.0, 40.0, 40.0);
+    // (with the spinner while its song loads). The disc is the album and playlist pages' own:
+    // same radius, same glyph, tucked into the picture's bottom corner the same way.
+    let radio_center = (name_x + ORIGIN_PAGE_R, action_y);
+    let radio_rect = Rect::new(
+        radio_center.0 - ORIGIN_PAGE_R,
+        radio_center.1 - ORIGIN_PAGE_R,
+        ORIGIN_PAGE_R * 2.0,
+        ORIGIN_PAGE_R * 2.0,
+    );
     let radio_loading = radio_active && track.is_none_or(|track| track.loading);
     let radio_hover =
         has_radio && !radio_loading && pointer_in_view && cx.over_clickable(radio_rect);
@@ -6086,17 +6821,17 @@ fn artist_page(
     // Like the bar's play disc, the disc is lit whenever the button is available.
     let radio_live = cx.anims.toggle("radio_on", 0, has_radio, rate::QUICK);
     let (radio_disc, radio_ink) = disc_colours(radio_live, radio_hv);
-    cx.draw().round_rect(radio_rect, 20.0, radio_disc);
+    cx.draw().round_rect(radio_rect, ORIGIN_PAGE_R, radio_disc);
     if radio_loading {
-        draw_spinner(cx, radio_center, SPINNER_RADIUS, radio_ink);
+        draw_spinner(cx, radio_center, ORIGIN_PAGE_GLYPH * 0.5, radio_ink);
     } else if radio_active {
         if track.is_some_and(|track| !track.paused) {
-            cx.icon(Icon::Pause, radio_center, 22.0, radio_ink);
+            cx.icon(Icon::Pause, radio_center, ORIGIN_PAGE_GLYPH, radio_ink);
         } else {
-            cx.icon(Icon::Play, radio_center, 22.0, radio_ink);
+            cx.icon(Icon::Play, radio_center, ORIGIN_PAGE_GLYPH, radio_ink);
         }
     } else {
-        cx.icon(Icon::Radio, radio_center, 22.0, radio_ink);
+        cx.icon(Icon::Radio, radio_center, ORIGIN_PAGE_GLYPH, radio_ink);
     }
     if has_radio && !radio_loading && pointer_in_view && cx.clicked(radio_rect) {
         actions.push(Action::ToggleRadio(page.browse_id.clone()));
@@ -6104,7 +6839,10 @@ fn artist_page(
 
     // Saving the artist keeps their page on this device (there is no audio to download).
     let saved = cx.saved.artists.contains(&page.browse_id);
-    let button = (name_x + 40.0 + 12.0 + SAVE_ARTIST_R, action_y);
+    let button = (
+        name_x + 2.0 * ORIGIN_PAGE_R + 12.0 + SAVE_ARTIST_R,
+        action_y,
+    );
     if save_button(
         cx,
         hash(&page.browse_id) ^ SALT_HEAD,
@@ -6149,6 +6887,7 @@ fn artist_page(
             f32::INFINITY,
             true,
             false,
+            None,
             Action::PlayDetail,
             0,
             actions,
@@ -6163,6 +6902,8 @@ fn artist_page(
             let ty = grid_top + (k / columns) as f32 * (TILE + TILE_TEXT_H + TILE_GAP);
             album_tile(
                 cx,
+                state,
+                track,
                 view,
                 actions,
                 (x, ty),
@@ -6177,9 +6918,12 @@ fn artist_page(
 }
 
 /// An album on an artist's page: a square cover, then its title and meta. The whole tile opens the
-/// album, and washes on hover like a row does.
+/// album, and washes on hover like a row does; its cover also offers the album's play disc.
+#[allow(clippy::too_many_arguments)]
 fn album_tile(
     cx: &mut Cx,
+    state: &State,
+    track: Option<&TrackView>,
     view: Rect,
     actions: &mut Vec<Action>,
     origin: (f32, f32),
@@ -6189,6 +6933,8 @@ fn album_tile(
     let target = Detail::Album(card.browse_id.clone());
     media_tile(
         cx,
+        state,
+        track,
         view,
         actions,
         origin,
@@ -6232,6 +6978,8 @@ fn draw_card_surface(
 #[allow(clippy::too_many_arguments)]
 fn media_tile(
     cx: &mut Cx,
+    state: &State,
+    track: Option<&TrackView>,
     view: Rect,
     actions: &mut Vec<Action>,
     origin: (f32, f32),
@@ -6256,6 +7004,42 @@ fn media_tile(
     );
     let radius = if round { TILE * 0.5 } else { 10.0 };
     cx.cover(thumbnail, Rect::new(x, y, TILE, TILE), radius, 1.0);
+    // An album tile offers its own play disc on hover. It stays visible while that album is the
+    // source of playback, so its spinner/pause/play state can be read and used without hovering.
+    // Round artist tiles are not albums and have no such control.
+    let album_origin = match &target {
+        Detail::Album(id) => Some(Origin::Album(id.clone())),
+        _ => None,
+    };
+    let mut play_zone = None;
+    if let Some(origin) = album_origin.as_ref() {
+        let play_key = key ^ SALT_ORIGIN_TILE;
+        let active = origin_is_active(state, origin);
+        let reveal = cx
+            .anims
+            .toggle("origin_reveal", play_key, hovered || active, rate::QUICK);
+        let play_center = (x + TILE - 28.0, y + TILE - 28.0);
+        if origin_transport_button(
+            cx,
+            state,
+            track,
+            origin,
+            true,
+            play_center,
+            20.0,
+            22.0,
+            play_key,
+            reveal,
+        ) {
+            actions.push(Action::PlayOrigin(origin.clone()));
+        }
+        play_zone = Some(Rect::new(
+            play_center.0 - 20.0,
+            play_center.1 - 20.0,
+            40.0,
+            40.0,
+        ));
+    }
     cx.text_fit(
         Rect::new(x, y + TILE + 6.0, TILE, 20.0),
         title,
@@ -6270,7 +7054,8 @@ fn media_tile(
         theme::muted(),
         Align::Left,
     );
-    if pointer_in_view && cx.clicked(pill) {
+    let over_play = play_zone.is_some_and(|zone| zone.contains(cx.pointer.pos));
+    if pointer_in_view && cx.clicked(pill) && !over_play {
         actions.push(Action::Open(target));
     }
 }
@@ -6345,6 +7130,7 @@ fn search_results(
                 age,
                 true,
                 false,
+                None,
                 Action::Play,
                 0,
                 actions,
@@ -6356,6 +7142,8 @@ fn search_results(
                 let ty = y + (k / columns) as f32 * (TILE + TILE_TEXT_H + TILE_GAP);
                 media_tile(
                     cx,
+                    state,
+                    track,
                     view,
                     actions,
                     (x, ty),
@@ -6374,7 +7162,16 @@ fn search_results(
             for (k, album) in state.result_albums.iter().enumerate() {
                 let x = left + (k % columns) as f32 * (TILE + TILE_GAP);
                 let ty = y + (k / columns) as f32 * (TILE + TILE_TEXT_H + TILE_GAP);
-                album_tile(cx, view, actions, (x, ty), album, 9000 + k as u32);
+                album_tile(
+                    cx,
+                    state,
+                    track,
+                    view,
+                    actions,
+                    (x, ty),
+                    album,
+                    9000 + k as u32,
+                );
             }
         }
         _ => {
@@ -6614,8 +7411,10 @@ const TOP_COVER: f32 = 120.0;
 
 /// An album: its cover, its title, the artist (a link), and its meta line; then its tracks. The
 /// rows repeat neither the album's name nor its cover, since the page already shows both.
+#[allow(clippy::too_many_arguments)]
 fn album_page(
     cx: &mut Cx,
+    state: &State,
     track: Option<&TrackView>,
     page: &AlbumPage,
     lengths: &HashMap<String, String>,
@@ -6643,10 +7442,11 @@ fn album_page(
     let cover = Rect::new(left, body.y + PAGE_TOP, COVER_BIG, COVER_BIG);
     cx.cover(page.thumbnail.as_deref(), cover, 12.0, 1.0);
 
-    // Title, artist and meta, standing centred on the height of the cover.
+    // Title, artist and meta. The block sits a little high of the cover's centre and its rows are
+    // tighter, leaving clear air between the bottom info line and the transport disc below.
     let text_x = cover.x + COVER_BIG + 28.0;
     let text_w = (body.x + body.w - 36.0 - text_x).max(40.0);
-    let block_y = cover.y + (COVER_BIG - 92.0) * 0.5;
+    let block_y = cover.y + (COVER_BIG - 92.0) * 0.5 - 6.0;
     cx.text_fit(
         Rect::new(text_x, block_y, text_w, 34.0),
         &page.title,
@@ -6658,14 +7458,14 @@ fn album_page(
         cx,
         "link_album_artist",
         0,
-        Rect::new(text_x, block_y + 42.0, text_w, 22.0),
+        Rect::new(text_x, block_y + 40.0, text_w, 22.0),
         &page.artist,
         15.0,
         1.0,
         page.artist_id.clone().map(Detail::Artist),
     );
     cx.text_fit(
-        Rect::new(text_x, block_y + 74.0, text_w, 18.0),
+        Rect::new(text_x, block_y + 68.0, text_w, 18.0),
         &page.meta,
         13.0,
         theme::muted(),
@@ -6675,13 +7475,30 @@ fn album_page(
         actions.push(Action::Open(target));
     }
 
-    // Saving the album saves every song on it.
-    let saved = cx.saved.albums.contains(&page.browse_id);
-    let button = (
-        text_x + SAVE_HEAD_R,
-        cover.y + COVER_BIG - SAVE_HEAD_R - 2.0,
-    );
     let pointer_in_view = cx.pointer_in(view);
+    let action_y = cover.y + COVER_BIG - ORIGIN_PAGE_R;
+    // The album's own play disc: starts from its first track, then follows this album's run just
+    // like the artist page's radio disc follows its radio run.
+    let origin = Origin::Album(page.browse_id.clone());
+    let play_clicked = origin_transport_button(
+        cx,
+        state,
+        track,
+        &origin,
+        !page.tracks.is_empty(),
+        (text_x + ORIGIN_PAGE_R, action_y),
+        ORIGIN_PAGE_R,
+        ORIGIN_PAGE_GLYPH,
+        hash(&page.browse_id) ^ SALT_ORIGIN_ALBUM_PAGE,
+        1.0,
+    );
+    if play_clicked {
+        actions.push(Action::PlayOrigin(origin));
+    }
+
+    // Saving the album saves every song on it, right beside the play disc.
+    let saved = cx.saved.albums.contains(&page.browse_id);
+    let button = (text_x + 2.0 * ORIGIN_PAGE_R + 12.0 + SAVE_HEAD_R, action_y);
     if save_button(
         cx,
         hash(&page.browse_id) ^ SALT_HEAD,
@@ -6714,6 +7531,7 @@ fn album_page(
             f32::INFINITY,
             false,
             false,
+            None,
             Action::PlayDetail,
             0,
             actions,
@@ -6891,6 +7709,80 @@ fn disc_colours(live: f32, hover: f32) -> (Color, Color) {
     )
 }
 
+/// Animation keys for the album/playlist transport discs. Each place a parent can appear owns a
+/// salt, so the same playlist on its page and pinned in the sidebar never share a hover spring.
+const SALT_ORIGIN_ALBUM_PAGE: u32 = 0x41b0_5f1d;
+const SALT_ORIGIN_PLAYLIST_PAGE: u32 = 0x52c1_6a2e;
+const SALT_ORIGIN_TILE: u32 = 0x63d2_7b3f;
+const SALT_ORIGIN_PIN: u32 = 0x74e3_8c50;
+/// The large transport disc on an album's, an artist's or a playlist's own page: one size for
+/// all three. It is deliberately bigger than the compact one in a pinned sidebar row and the
+/// hover one on a tile.
+const ORIGIN_PAGE_R: f32 = 24.0;
+/// The glyph inside that disc, scaled with it.
+const ORIGIN_PAGE_GLYPH: f32 = 26.0;
+
+/// Whether this album or playlist is the source playback is currently following (or waiting on
+/// its page to arrive before it starts).
+fn origin_is_active(state: &State, origin: &Origin) -> bool {
+    state.playlist.origin() == Some(origin) || state.pending_origin.as_ref() == Some(origin)
+}
+
+/// The round transport disc used by an album's or playlist's own play button. It shares the media
+/// bar's colours and glyphs: accent while available, lifting on hover; spinner while this parent's
+/// song loads, pause while it is sounding, play while it is paused or idle. It follows only its
+/// `origin`: hearing a song from this album by another route leaves the button idle.
+#[allow(clippy::too_many_arguments)]
+fn origin_transport_button(
+    cx: &mut Cx,
+    state: &State,
+    track: Option<&TrackView>,
+    origin: &Origin,
+    enabled: bool,
+    center: P,
+    radius: f32,
+    glyph: f32,
+    key: u32,
+    appear: f32,
+) -> bool {
+    let appear = appear.clamp(0.0, 1.0);
+    if appear <= 0.005 {
+        return false;
+    }
+    let rect = Rect::new(
+        center.0 - radius,
+        center.1 - radius,
+        radius * 2.0,
+        radius * 2.0,
+    );
+    let is_origin = state.playlist.origin() == Some(origin);
+    let pending = state.pending_origin.as_ref() == Some(origin);
+    // Waiting for an unloaded album's page, or for this parent's first/next song to open.
+    let loading = enabled && (pending || (is_origin && track.is_none_or(|track| track.loading)));
+    let playing = is_origin && track.is_some_and(|track| !track.loading && !track.paused);
+    let hover = enabled && !loading && appear > 0.35 && cx.over_clickable(rect);
+    let hv = cx
+        .anims
+        .spring(
+            "origin_hover",
+            key,
+            if hover { 1.0 } else { 0.0 },
+            rate::SNAP,
+        )
+        .clamp(0.0, 1.0);
+    let live = cx.anims.toggle("origin_on", key, enabled, rate::QUICK);
+    let (disc, ink) = disc_colours(live, hv);
+    cx.draw().round_rect(rect, radius, fade(disc, appear));
+    if loading {
+        draw_spinner(cx, center, glyph * 0.5, fade(ink, appear));
+    } else if playing {
+        cx.icon(Icon::Pause, center, glyph, fade(ink, appear));
+    } else {
+        cx.icon(Icon::Play, center, glyph, fade(ink, appear));
+    }
+    enabled && !loading && appear > 0.35 && cx.clicked(rect)
+}
+
 fn draw_bar(
     cx: &mut Cx,
     state: &mut State,
@@ -7005,6 +7897,7 @@ fn draw_bar(
             actions.push(Action::OpenMenu(TrackMenu {
                 hit: hit.clone(),
                 at: cx.pointer.pos,
+                pick: false,
             }));
         }
     }
@@ -8975,37 +9868,36 @@ fn draw_confirm_dialog(
     height: f32,
     actions: &mut Vec<Action>,
 ) {
+    // The title already says what goes; the body need only say that it cannot come back.
     let (title, body) = match dialog {
-        ConfirmDialog::Downloads => (
-            "Delete downloaded songs?",
-            "This will delete all of the local copies of your albums and songs saved to Collections.",
-        ),
-        ConfirmDialog::DeleteTheme(_) => (
-            "Delete theme?",
-            "This will permanently delete this theme.",
-        ),
-        ConfirmDialog::RemoveBackground => (
-            "Delete background?",
-            "This will permanently delete this background.",
-        ),
+        ConfirmDialog::Downloads => ("Delete downloaded songs?", "This cannot be undone."),
+        ConfirmDialog::DeleteTheme(_) => ("Delete theme?", "This cannot be undone."),
+        ConfirmDialog::RemoveBackground => ("Delete background?", "This cannot be undone."),
+        ConfirmDialog::DeletePlaylist(_) => ("Delete playlist?", "This cannot be undone."),
     };
     cx.draw().rect(
         Rect::new(0.0, 0.0, width, height),
         Color::rgba(0, 0, 0, 150),
     );
-    let w = 420.0f32.min(width - 40.0);
-    let h = 184.0;
+    // Sized to its two lines and two icon buttons, capped by the window so a small window
+    // shrinks the panel instead of being filled by it.
+    let w = 340.0f32.min(width - 40.0);
+    let h = 150.0f32.min(height - 40.0);
     let panel = Rect::new(
         ((width - w) * 0.5).round(),
         ((height - h) * 0.5).round(),
         w,
         h,
     );
+    // A press on the veil cancels, like clicking off any other popup.
+    if cx.pointer.pressed && !panel.contains(cx.pointer.pos) {
+        actions.push(Action::ConfirmDialog(None));
+    }
     let layer = cx.draw().set_layer(MENU_LAYER + 1);
     cx.draw().backdrop_rounded(panel, Color::WHITE, 16.0);
     cx.draw().round_rect(panel, 16.0, theme::panel());
     cx.text(
-        Rect::new(panel.x + 24.0, panel.y + 22.0, w - 48.0, 26.0),
+        Rect::new(panel.x + 24.0, panel.y + 20.0, w - 48.0, 26.0),
         title,
         17.0,
         theme::fg(),
@@ -9013,44 +9905,50 @@ fn draw_confirm_dialog(
     );
     let body_h = cx.text_block_height(w - 48.0, body, 13.0, 1.35);
     cx.text_block(
-        Rect::new(panel.x + 24.0, panel.y + 56.0, w - 48.0, body_h),
+        Rect::new(panel.x + 24.0, panel.y + 50.0, w - 48.0, body_h),
         body,
         13.0,
         theme::muted(),
         1.35,
         Align::Center,
     );
-    let by = panel.y + h - 54.0;
-    let cancel_w = 92.0;
-    let delete_w = 92.0;
-    let gap = 10.0;
+    // Icon-only pills, like the crop menu's cancel cross and confirm check: a bare cross to
+    // keep the thing, and the trash can to delete it.
+    let by = panel.y + h - 18.0 - 38.0;
+    let cancel_w = 44.0;
+    let delete_w = 44.0;
+    let gap = 8.0;
     let bx = panel.x + (w - (cancel_w + gap + delete_w)) * 0.5;
-    if dialog_button(cx, Rect::new(bx, by, cancel_w, 34.0), "Cancel", None, false) {
+    if dialog_button(cx, Rect::new(bx, by, cancel_w, 38.0), Icon::X, false) {
         actions.push(Action::ConfirmDialog(None));
     }
     if dialog_button(
         cx,
-        Rect::new(bx + cancel_w + gap, by, delete_w, 34.0),
-        "Delete",
-        None,
+        Rect::new(bx + cancel_w + gap, by, delete_w, 38.0),
+        Icon::Trash2,
         true,
     ) {
         match dialog {
             ConfirmDialog::Downloads => actions.push(Action::SetDownloads(false)),
             ConfirmDialog::DeleteTheme(name) => actions.push(Action::DeleteTheme(name.clone())),
             ConfirmDialog::RemoveBackground => actions.push(Action::RemoveBackground),
+            ConfirmDialog::DeletePlaylist(id) => actions.push(Action::DeletePlaylist(id.clone())),
         }
     }
     cx.draw().set_layer(layer);
 }
 
-fn dialog_button(cx: &mut Cx, rect: Rect, label: &str, icon: Option<Icon>, danger: bool) -> bool {
+/// An icon-only pill in a confirmation dialog: the glyph centred, red for the destructive one.
+fn dialog_button(cx: &mut Cx, rect: Rect, icon: Icon, danger: bool) -> bool {
     let hover = cx.over_clickable(rect);
-    let hv = cx
-        .anims
-        .toggle("dlg_btn", hash(label) % 512, hover, rate::SNAP);
+    // Each glyph keeps its own hover spring.
+    let key = match icon {
+        Icon::Trash2 => 1,
+        _ => 0,
+    };
+    let hv = cx.anims.toggle("dlg_btn", key, hover, rate::SNAP);
     cx.draw()
-        .round_rect(rect, 9.0, mix(theme::raised(), theme::panel_hover(), hv));
+        .round_rect(rect, 10.0, mix(theme::raised(), theme::panel_hover(), hv));
     let base = if danger {
         theme::CLOSE_RED
     } else {
@@ -9062,18 +9960,12 @@ fn dialog_button(cx: &mut Cx, rect: Rect, label: &str, icon: Option<Icon>, dange
         theme::fg()
     };
     let ink = mix(base, hot, hv);
-    if let Some(icon) = icon {
-        cx.icon(icon, (rect.x + 18.0, rect.y + rect.h * 0.5), 14.0, ink);
-        cx.text(
-            Rect::new(rect.x + 28.0, rect.y, rect.w - 34.0, rect.h),
-            label,
-            13.0,
-            ink,
-            Align::Center,
-        );
-    } else {
-        cx.text(rect, label, 13.0, ink, Align::Center);
-    }
+    cx.icon(
+        icon,
+        (rect.x + rect.w * 0.5, rect.y + rect.h * 0.5),
+        18.0,
+        ink,
+    );
     cx.clicked(rect)
 }
 

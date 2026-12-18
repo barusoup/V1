@@ -24,6 +24,12 @@ yt-proxy = { path = "../yt-proxy" }
 yt-js = { path = "../yt-js" }
 yt-lyrics = { path = "../yt-lyrics" }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+# Animated playlist thumbnails are decoded in-process: no FFmpeg child or raw video
+# pipe per visible thumbnail.
+image-webp = "0.2.5"
+# Count and cut playlist titles by user-perceived characters, so an emoji or accented letter
+# takes one place in the title limit rather than several bytes.
+unicode-segmentation = "1.13.3"
 rand.workspace = true
 reqwest.workspace = true
 tokio.workspace = true

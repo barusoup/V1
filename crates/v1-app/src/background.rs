@@ -265,12 +265,28 @@ fn encode_still_ffmpeg(
 /// capped-FPS, modern-codec managed copy under `data_dir/backgrounds/`.
 fn prepare_animated_background(src: &Path, bg_dir: &Path, stamp: u128) -> Result<PathBuf, String> {
     let tools = dream_media::Tools::discover().map_err(|e| e.to_string())?;
-    let codecs = FfmpegCodecs::discover(&tools.ffmpeg);
     let (w, h, fps) = probe_video(&tools, src)?;
     // Ensure even dimensions for yuv420p.
     let w = (w & !1).max(2);
     let h = (h & !1).max(2);
     let vf = format!("scale={w}:{h}:flags=lanczos,fps={fps:.2}");
+    encode_animated(src, bg_dir, &format!("bg-{stamp}"), &vf, &[])
+        .map_err(|_| "Could not optimize the selected animated background.".to_owned())
+}
+
+/// Encode a moving picture (a GIF or video) to a silent looping file under `dir`, named `stem` with
+/// the extension of the first encoder that works here. `vf` is the filter chain and `extra` any
+/// output options. Tries the encoders in order of quality, so the file is as small as this build
+/// can make it.
+fn encode_animated(
+    src: &Path,
+    dir: &Path,
+    stem: &str,
+    vf: &str,
+    extra: &[&str],
+) -> Result<PathBuf, ()> {
+    let tools = dream_media::Tools::discover().map_err(|_| ())?;
+    let codecs = FfmpegCodecs::discover(&tools.ffmpeg);
 
     struct Candidate<'a> {
         ext: &'a str,
@@ -338,7 +354,7 @@ fn prepare_animated_background(src: &Path, bg_dir: &Path, stamp: u128) -> Result
         if !c.usable {
             continue;
         }
-        let dst = bg_dir.join(format!("bg-{stamp}.{}", c.ext));
+        let dst = dir.join(format!("{stem}.{}", c.ext));
         let mut cmd = hidden_command(&tools.ffmpeg);
         cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-nostdin", "-i"])
             .arg(src)
@@ -355,7 +371,8 @@ fn prepare_animated_background(src: &Path, bg_dir: &Path, stamp: u128) -> Result
                 "-pix_fmt",
                 "yuv420p",
             ])
-            .args(c.args);
+            .args(c.args)
+            .args(extra);
         if c.faststart {
             cmd.args(["-movflags", "+faststart"]);
         }
@@ -366,7 +383,128 @@ fn prepare_animated_background(src: &Path, bg_dir: &Path, stamp: u128) -> Result
         let _ = std::fs::remove_file(&dst);
     }
 
-    Err("Could not optimize the selected animated background.".to_owned())
+    Err(())
+}
+
+/// Make a thumbnail clip for a playlist: the square `crop` (`x`, `y`, `side`, in the source's own
+/// pixels) of the moving source `src`, scaled to `side` pixels, silent, looping, and cut to
+/// [`crate::playlists::CLIP_SECS`].
+///
+/// The upload is deliberately lighter than a video: a capped frame rate and duration, a small
+/// square, and an animated WebP at a fair lossy quality. WebP frames decode in-process while the
+/// thumbnail loops, which keeps playback free of a video process, a raw-frame pipe and the large
+/// decoder buffer pool a video session reserves. That matters because the same clip plays in the
+/// grid, on the playlist's page and beside the pinned playlists.
+pub fn encode_clip(
+    src: &Path,
+    dir: &Path,
+    stem: &str,
+    crop: (u32, u32, u32),
+    side: u32,
+) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let tools = dream_media::Tools::discover().map_err(|e| e.to_string())?;
+    let (_, _, source_fps) = probe_video(&tools, src)?;
+    let codecs = FfmpegCodecs::discover(&tools.ffmpeg);
+    if !codecs.has_enc("libwebp_anim") {
+        return Err("This build cannot make animated playlist thumbnails.".to_owned());
+    }
+    // Even crop geometry for the chroma planes, and a square that never reaches past the source.
+    let (x, y, crop_side) = crop;
+    let crop_side = (crop_side & !1).max(2);
+    let x = x & !1;
+    let y = y & !1;
+    let side = (side & !1).max(2);
+    // A slow source keeps its gentler cadence; a busy one is sampled down rather than decoded and
+    // re-uploaded sixty times a second for a thumbnail that is at most a few hundred pixels wide.
+    let fps = if source_fps.is_finite() && source_fps > 0.0 {
+        source_fps.clamp(1.0, crate::playlists::CLIP_FPS)
+    } else {
+        crate::playlists::CLIP_FPS
+    };
+    let vf = format!(
+        "crop={crop_side}:{crop_side}:{x}:{y},scale={side}:{side}:flags=lanczos,fps={fps:.3}"
+    );
+    let dst = dir.join(format!("{stem}.webp"));
+    let mut cmd = hidden_command(&tools.ffmpeg);
+    cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-nostdin", "-i"])
+        .arg(src)
+        .args([
+            "-an",
+            "-sn",
+            "-dn",
+            "-map_metadata",
+            "-1",
+            "-vf",
+            &vf,
+            "-t",
+            crate::playlists::CLIP_SECS,
+            "-c:v",
+            "libwebp_anim",
+            // Keep an alpha plane even though every pixel is opaque: the decoder then writes RGBA
+            // directly into the upload buffer instead of RGB that needs expanding every frame.
+            "-pix_fmt",
+            "yuva420p",
+            "-lossless",
+            "0",
+            "-quality",
+            crate::playlists::CLIP_QUALITY,
+            "-preset",
+            "picture",
+            "-loop",
+            "0",
+            "-compression_level",
+            "4",
+        ])
+        .arg(&dst);
+    if cmd.status().is_ok_and(|s| s.success()) && dst.exists() {
+        Ok(dst)
+    } else {
+        let _ = std::fs::remove_file(&dst);
+        Err("Could not make the looping thumbnail from this file.".to_owned())
+    }
+}
+
+/// One square frame of a moving source: the `crop` (`x`, `y`, `side` in the source's pixels)
+/// scaled to `side` pixels and written to `dst` as a JPEG. Used for the still behind a clip while
+/// its first frame loads or when the clip cannot play.
+pub fn still_square(
+    src: &Path,
+    dst: &Path,
+    crop: (u32, u32, u32),
+    side: u32,
+) -> Result<(), String> {
+    let tools = dream_media::Tools::discover().map_err(|e| e.to_string())?;
+    let (x, y, side_src) = crop;
+    let vf = format!("crop={side_src}:{side_src}:{x}:{y},scale={side}:{side}:flags=lanczos");
+    let mut cmd = hidden_command(&tools.ffmpeg);
+    cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-nostdin", "-i"])
+        .arg(src)
+        .args(["-frames:v", "1", "-vf", &vf])
+        .arg(dst);
+    if cmd.status().is_ok_and(|s| s.success()) && dst.exists() {
+        Ok(())
+    } else {
+        let _ = std::fs::remove_file(dst);
+        Err("This file has no picture to frame.".to_owned())
+    }
+}
+
+/// A single frame of `src` (its first) written to `dst` as a JPEG that fits a `side` box, keeping
+/// its shape.
+pub fn still(src: &Path, dst: &Path, side: u32) -> Result<(), String> {
+    let tools = dream_media::Tools::discover().map_err(|e| e.to_string())?;
+    let vf = format!("scale={side}:{side}:force_original_aspect_ratio=decrease");
+    let mut cmd = hidden_command(&tools.ffmpeg);
+    cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-nostdin", "-i"])
+        .arg(src)
+        .args(["-frames:v", "1", "-vf", &vf])
+        .arg(dst);
+    if cmd.status().is_ok_and(|s| s.success()) && dst.exists() {
+        Ok(())
+    } else {
+        Err("This file has no picture to frame.".to_owned())
+    }
 }
 
 /// Remove any managed background files in `data_dir/backgrounds/` that are no longer referenced.
@@ -391,7 +529,7 @@ pub fn prune_unused_backgrounds(data_dir: &Path, keep: &[&Path]) {
     }
 }
 
-fn hidden_command(program: &Path) -> Command {
+pub(crate) fn hidden_command(program: &Path) -> Command {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let mut cmd = Command::new(program);
