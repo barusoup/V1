@@ -18,7 +18,6 @@
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use regex::Regex;
 use rquickjs::{Context, Runtime};
 use tokio::sync::oneshot;
 
@@ -539,16 +538,16 @@ async fn generate_it(
     http: &reqwest::Client,
     botguard_response: &str,
 ) -> Result<(String, u64), WebPoError> {
-    let form = [
-        ("key", GOOG_API_KEY),
-        ("requestKey", REQUEST_KEY),
-        ("response", botguard_response),
-    ];
+    let payload = [REQUEST_KEY, botguard_response];
+    let body_text = serde_json::to_string(&payload)
+        .map_err(|e| WebPoError::GenerateIt(e.to_string()))?;
     let resp = http
         .post(GENERATE_IT)
+        .header("content-type", "application/json+protobuf")
+        .header("x-goog-api-key", GOOG_API_KEY)
+        .header("x-user-agent", "grpc-web-javascript/0.1")
         .header("user-agent", USER_AGENT)
-        .header("content-type", "application/x-www-form-urlencoded")
-        .form(&form)
+        .body(body_text)
         .send()
         .await?;
     let status = resp.status();
@@ -559,13 +558,16 @@ async fn generate_it(
         });
     }
     let body: serde_json::Value = resp.json().await?;
-    let token = body
-        .get("integrityToken")
+    let parts = body.as_array().ok_or_else(|| {
+        WebPoError::GenerateIt("the integrity response was not an array".into())
+    })?;
+    let token = parts
+        .first()
         .and_then(|v| v.as_str())
         .ok_or_else(|| WebPoError::GenerateIt("no integrityToken in the response".into()))?
         .to_owned();
-    let ttl = body
-        .get("expiresInSeconds")
+    let ttl = parts
+        .get(1)
         .and_then(|v| v.as_u64())
         .unwrap_or(12 * 60 * 60);
     Ok((token, ttl))
@@ -727,6 +729,7 @@ impl Worker {
         // (a timer or a later job), which the browser event loop would run while the
         // caller awaited the response. Give that work a bounded grace period to land.
         self.wait_for_signal()?;
+
         let signal_len: u32 = self.eval("__webpo.signal.length")?;
         if signal_len == 0 {
             return Err(WebPoError::BotGuard(
