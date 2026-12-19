@@ -16,7 +16,8 @@ use std::time::Duration;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::{watch, Semaphore};
 use yt_client::{
-    connect, AlbumPage, ArtistPage, InnerTube, SearchResults, TransportConfig, WebConfig,
+    connect, preferred_local_address, AlbumPage, ArtistPage, InnerTube, SearchResults,
+    TransportConfig, WebConfig,
 };
 use yt_js::Player;
 use yt_lyrics::{Lookup, Query, Service as LyricsService};
@@ -629,7 +630,13 @@ async fn connect_with_retry(
 ) -> Option<(InnerTube, WebConfig)> {
     let mut wait = Duration::from_secs(1);
     loop {
-        let error = match connect(TransportConfig::default(), Default::default()).await {
+        // Pin the address family for every YouTube connection (see TransportConfig):
+        // stream URLs are bound to the egress that asked for them.
+        let config = TransportConfig {
+            local_address: preferred_local_address(),
+            ..Default::default()
+        };
+        let error = match connect(config, Default::default()).await {
             Ok(connected) => return Some(connected),
             Err(error) => error,
         };
@@ -663,14 +670,14 @@ async fn build_resolver(
         .map_err(|e| e.to_string())?;
     // The stream probe checks what the range proxy will later fetch, so it speaks the same
     // HTTP/1.1 (see the proxy's upstream client).
-    let prober = HttpProber::new(
-        reqwest::Client::builder()
-            .no_proxy()
-            .http1_only()
-            .connect_timeout(Duration::from_secs(10))
-            .build()
-            .map_err(|e| e.to_string())?,
-    );
+    let mut prober_builder = reqwest::Client::builder()
+        .no_proxy()
+        .http1_only()
+        .connect_timeout(Duration::from_secs(10));
+    if let Some(addr) = preferred_local_address() {
+        prober_builder = prober_builder.local_address(addr);
+    }
+    let prober = HttpProber::new(prober_builder.build().map_err(|e| e.to_string())?);
     // Reading the stream-URL cache is file I/O; keep it off the async workers.
     let cache_path = data_dir.join("streams.json");
     let cache = tokio::task::spawn_blocking(move || FileCache::open(cache_path))
@@ -678,7 +685,7 @@ async fn build_resolver(
         .map_err(|e| e.to_string())?;
     Ok(Resolver::new(
         tube,
-        YtScripts::new(player),
+        YtScripts::with_http(player, http.clone()),
         prober,
         cache,
         ResolverConfig::default(),
@@ -693,11 +700,14 @@ async fn serve(
     // The proxy needs a client with no total timeout; it enforces its own per-read stall limit. It
     // also speaks HTTP/1.1 only: bounded ranges at full speed are what was measured against
     // YouTube's servers, and nothing says the same holds over HTTP/2.
-    let upstream = reqwest::Client::builder()
+    let mut upstream_builder = reqwest::Client::builder()
         .no_proxy()
         .http1_only()
-        .connect_timeout(Duration::from_secs(10))
-        .build()?;
+        .connect_timeout(Duration::from_secs(10));
+    if let Some(addr) = preferred_local_address() {
+        upstream_builder = upstream_builder.local_address(addr);
+    }
+    let upstream = upstream_builder.build()?;
     // The proxy binds a loopback port and needs nothing from the network, so it starts beside the
     // bootstrap instead of after it.
     let (proxy, connected) = tokio::join!(
@@ -717,11 +727,14 @@ async fn serve(
         .timeout(Duration::from_secs(30))
         .build()?;
     // The player script comes from www.youtube.com, which resets HTTP/2 requests from this client.
-    let script_http = reqwest::Client::builder()
+    let mut script_builder = reqwest::Client::builder()
         .http1_only()
         .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(60))
-        .build()?;
+        .timeout(Duration::from_secs(60));
+    if let Some(addr) = preferred_local_address() {
+        script_builder = script_builder.local_address(addr);
+    }
+    let script_http = script_builder.build()?;
 
     let (player_tx, player_rx) = watch::channel(PlayerState::Loading);
     let net = Arc::new(Net {

@@ -1542,12 +1542,26 @@ fn smoke() {
         .expect("runtime");
     runtime.block_on(async {
         let started = Instant::now();
-        let (tube, web) = yt_client::connect(TransportConfig::default(), Default::default())
+        let pin = yt_client::preferred_local_address();
+        let (tube, web) = yt_client::connect(
+            TransportConfig {
+                local_address: pin,
+                ..Default::default()
+            },
+            Default::default(),
+        )
             .await
             .expect("connect");
         println!("connect          {:?}", started.elapsed());
 
-        let http = reqwest::Client::builder().build().expect("http");
+        let mut http_builder = reqwest::Client::builder()
+            .http1_only()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(60));
+        if let Some(addr) = pin {
+            http_builder = http_builder.local_address(addr);
+        }
+        let http = http_builder.build().expect("http");
         let player = Player::load(
             &http,
             &data_dir().join("player"),
@@ -1557,13 +1571,15 @@ fn smoke() {
         .expect("player script");
         println!("player script    {:?}", started.elapsed());
 
+        let mut upstream_builder = reqwest::Client::builder()
+            .no_proxy()
+            .http1_only()
+            .connect_timeout(Duration::from_secs(10));
+        if let Some(addr) = pin {
+            upstream_builder = upstream_builder.local_address(addr);
+        }
         let proxy = Proxy::start(
-            reqwest::Client::builder()
-                .no_proxy()
-                .http1_only()
-                .connect_timeout(Duration::from_secs(10))
-                .build()
-                .expect("upstream"),
+            upstream_builder.build().expect("upstream"),
             ProxyConfig::default(),
         )
         .await
@@ -1571,14 +1587,14 @@ fn smoke() {
 
         let resolver = Resolver::new(
             tube.clone(),
-            YtScripts::new(player),
-            HttpProber::new(
-                reqwest::Client::builder()
-                    .no_proxy()
-                    .http1_only()
-                    .build()
-                    .expect("prober"),
-            ),
+            YtScripts::with_http(player, http.clone()),
+            HttpProber::new({
+                let mut prober_builder = reqwest::Client::builder().no_proxy().http1_only();
+                if let Some(addr) = pin {
+                    prober_builder = prober_builder.local_address(addr);
+                }
+                prober_builder.build().expect("prober")
+            }),
             FileCache::open(data_dir().join("streams.json")),
             ResolverConfig::default(),
         );

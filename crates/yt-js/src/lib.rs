@@ -16,11 +16,13 @@
 
 pub mod discover;
 pub mod engine;
+pub mod webpo;
 
 use std::path::{Path, PathBuf};
 
 pub use discover::{discover, DiscoverError, Entries};
 pub use engine::{Engine, EngineError};
+pub use webpo::{cold_start_token, visitor_id, WebPoError, WebPoMinter};
 
 const USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0";

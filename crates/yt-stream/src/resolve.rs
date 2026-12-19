@@ -131,10 +131,10 @@ impl<S: PlayerScripts, P: Prober, C: UrlCache> Resolver<S, P, C> {
 
         let session = self.tube.session.snapshot();
         let sts = self.scripts.signature_timestamp().await;
-        let pot = match session.visitor_data.as_deref() {
-            Some(v) => self.scripts.po_token(v).await,
-            None => None,
-        };
+        // The PoToken is fetched lazily: minting one is only worth it for a client that
+        // needs one up front, or when a client's URL is refused without one (below).
+        // `None` is "not fetched yet"; `Some(None)` is "fetched, none available".
+        let mut fetched_pot: Option<Option<String>> = None;
 
         let mut tried = Vec::new();
         let chain = self.config.chain.clone();
@@ -152,16 +152,30 @@ impl<S: PlayerScripts, P: Prober, C: UrlCache> Resolver<S, P, C> {
                 tried.push(attempt(kind, "no signature timestamp"));
                 continue;
             }
-            if needs_pot && pot.is_none() {
-                tried.push(attempt(kind, "no PoToken"));
-                continue;
+            let mut request_pot: Option<String> = None;
+            if needs_pot {
+                request_pot = match &fetched_pot {
+                    Some(cached) => cached.clone(),
+                    None => {
+                        let fetched = match session.visitor_data.as_deref() {
+                            Some(v) => self.scripts.po_token(v).await,
+                            None => None,
+                        };
+                        fetched_pot = Some(fetched.clone());
+                        fetched
+                    }
+                };
+                if request_pot.is_none() {
+                    tried.push(attempt(kind, "no PoToken"));
+                    continue;
+                }
             }
 
             let req = PlayerRequest {
                 video_id,
                 playlist_id: None,
                 signature_timestamp: if spec.needs_sts { sts } else { None },
-                po_token: if needs_pot { pot.as_deref() } else { None },
+                po_token: if needs_pot { request_pot.as_deref() } else { None },
             };
             let resp = match self.tube.player(kind, self.config.auth, req).await {
                 Ok(r) => r,
@@ -204,16 +218,50 @@ impl<S: PlayerScripts, P: Prober, C: UrlCache> Resolver<S, P, C> {
                 tried.push(attempt(kind, "URL could not be made playable"));
                 continue;
             };
+            let mut used_pot = false;
             if needs_pot {
-                if let Some(token) = &pot {
+                if let Some(token) = &request_pot {
                     url = with_query(&url, "pot", token);
+                    used_pot = true;
                 }
             }
 
             let headers = stream_headers(&spec, &session);
             if !self.prober.probe(&url, &headers).await {
-                tried.push(attempt(kind, "URL refused on HEAD"));
-                continue;
+                // googlevideo caps an unattested URL at the first MiB, and some identities'
+                // URLs are refused outright without one. The probe reads past the cap, so a
+                // refusal there is exactly the case a PoToken fixes: retry once with one
+                // before giving up on this identity.
+                let token = if used_pot {
+                    None
+                } else {
+                    match &fetched_pot {
+                        Some(cached) => cached.clone(),
+                        None => {
+                            let fetched = match session.visitor_data.as_deref() {
+                                Some(v) => self.scripts.po_token(v).await,
+                                None => None,
+                            };
+                            fetched_pot = Some(fetched.clone());
+                            fetched
+                        }
+                    }
+                };
+                match token {
+                    Some(token) => {
+                        let with_pot = with_query(&url, "pot", &token);
+                        if self.prober.probe(&with_pot, &headers).await {
+                            url = with_pot;
+                        } else {
+                            tried.push(attempt(kind, "URL refused on probe, with and without a PoToken"));
+                            continue;
+                        }
+                    }
+                    None => {
+                        tried.push(attempt(kind, "URL refused on probe"));
+                        continue;
+                    }
+                }
             }
 
             let lifetime = streaming
@@ -282,4 +330,152 @@ pub(crate) fn now_unix() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use yt_client::{Format, Session, SharedSession, TransportConfig};
+
+    /// A one-endpoint fake InnerTube: every POST answers the same playable song.
+    fn fake_player_base() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut buf = vec![0u8; 8192];
+                let mut seen = Vec::new();
+                // Read headers, then the body they announce (best effort: one read usually
+                // has both, the loop just drains a slow client).
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                loop {
+                    match stream.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            seen.extend_from_slice(&buf[..n]);
+                            if seen.windows(4).any(|w| w == b"\r\n\r\n") && seen.len() > 512 {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let body = r#"{"playabilityStatus":{"status":"OK"},"streamingData":{"expiresInSeconds":3600,"adaptiveFormats":[{"itag":251,"mimeType":"audio/webm; codecs=\"opus\"","bitrate":150000,"audioQuality":"AUDIO_QUALITY_MEDIUM","audioChannels":2,"contentLength":"3000000","url":"https://example.com/a?x=1"}]},"videoDetails":{"title":"Song","author":"Artist","lengthSeconds":"200","musicVideoType":"MUSIC_VIDEO_TYPE_ATV"}}"#;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        format!("http://127.0.0.1:{port}/")
+    }
+
+    #[derive(Clone, Default)]
+    struct FakeScripts {
+        pot: Option<String>,
+        pot_calls: std::sync::Arc<AtomicUsize>,
+    }
+
+    impl PlayerScripts for FakeScripts {
+        async fn signature_timestamp(&self) -> Option<u32> {
+            None
+        }
+        async fn po_token(&self, _visitor_data: &str) -> Option<String> {
+            self.pot_calls.fetch_add(1, Ordering::SeqCst);
+            self.pot.clone()
+        }
+        async fn playable_url(&self, format: &Format, _client: ClientKind) -> Option<String> {
+            format.url.clone()
+        }
+    }
+
+    struct FakeProber {
+        accept: std::sync::Arc<dyn Fn(&str) -> bool + Send + Sync>,
+    }
+
+    impl Prober for FakeProber {
+        async fn probe(&self, url: &str, _headers: &[(String, String)]) -> bool {
+            (self.accept)(url)
+        }
+    }
+
+    fn resolver(
+        scripts: FakeScripts,
+        accept: impl Fn(&str) -> bool + Send + Sync + 'static,
+    ) -> Resolver<FakeScripts, FakeProber, crate::cache::MemoryCache> {
+        let config = TransportConfig {
+            base_url: fake_player_base(),
+            ..Default::default()
+        };
+        let session = SharedSession::new(Session {
+            visitor_data: Some("visitor".to_owned()),
+            ..Default::default()
+        });
+        let tube = InnerTube::new(config, session).expect("tube");
+        Resolver::new(
+            tube,
+            scripts,
+            FakeProber { accept: std::sync::Arc::new(accept) },
+            crate::cache::MemoryCache::default(),
+            ResolverConfig {
+                chain: vec![ClientKind::VisionOs],
+                ..Default::default()
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn a_refused_url_is_retried_with_a_potoken() {
+        // The shape googlevideo has now: an unattested URL dies past the first MiB, where
+        // the probe reads. With `pot=` appended it serves the whole stream.
+        let scripts = FakeScripts {
+            pot: Some("tok123".to_owned()),
+            ..Default::default()
+        };
+        let calls = scripts.pot_calls.clone();
+        let resolver = resolver(scripts, |url| url.contains("pot=tok123"));
+        let resolved = resolver.resolve("abc123").await.expect("resolved");
+        assert!(resolved.url.contains("pot=tok123"), "url: {}", resolved.url);
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "the token is minted once");
+    }
+
+    #[tokio::test]
+    async fn an_accepted_url_never_asks_for_a_potoken() {
+        // Lazy fetching: a stream that probes fine unattested (VisionOS on a good day)
+        // must not pay for a token it does not use.
+        let scripts = FakeScripts {
+            pot: Some("tok123".to_owned()),
+            ..Default::default()
+        };
+        let calls = scripts.pot_calls.clone();
+        let resolver = resolver(scripts, |_| true);
+        let resolved = resolver.resolve("abc123").await.expect("resolved");
+        assert!(!resolved.url.contains("pot="), "url: {}", resolved.url);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_url_refused_even_with_a_potoken_fails_the_identity() {
+        let scripts = FakeScripts {
+            pot: Some("tok123".to_owned()),
+            ..Default::default()
+        };
+        let resolver = resolver(scripts, |_| false);
+        match resolver.resolve("abc123").await {
+            Err(ResolveError::NoStream { tried, .. }) => {
+                assert_eq!(tried.len(), 1);
+                assert!(
+                    tried[0].reason.contains("PoToken"),
+                    "reason: {}",
+                    tried[0].reason
+                );
+            }
+            other => panic!("expected NoStream, got {other:?}"),
+        }
+    }
 }

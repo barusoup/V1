@@ -37,6 +37,11 @@ pub struct TransportConfig {
     pub timeout: Duration,
     /// Attempts for a request that failed at the network level.
     pub attempts: u32,
+    /// Pin the local address (and therefore the address family) every connection
+    /// egresses on. Stream URLs are bound to the egress address the `/player` request
+    /// came from, so the player, probe and proxy clients must share one family or
+    /// googlevideo refuses the stream. `None` leaves reqwest's own choice (raced).
+    pub local_address: Option<std::net::IpAddr>,
 }
 
 impl Default for TransportConfig {
@@ -47,6 +52,7 @@ impl Default for TransportConfig {
             proxy: None,
             timeout: Duration::from_secs(30),
             attempts: 3,
+            local_address: None,
         }
     }
 }
@@ -71,6 +77,9 @@ impl InnerTube {
             .timeout(config.timeout)
             .pool_idle_timeout(Duration::from_secs(300))
             .pool_max_idle_per_host(8);
+        if let Some(addr) = config.local_address {
+            builder = builder.local_address(addr);
+        }
         if let Some(p) = &config.proxy {
             builder = builder.proxy(reqwest::Proxy::all(p)?);
         }
@@ -289,6 +298,24 @@ impl InnerTube {
 }
 
 /// `Authorization: SAPISIDHASH <ts>_<sha1("<ts> <SAPISID> <origin>")>`.
+/// The local address to pin YouTube-facing clients to: the source address this machine
+/// would use for an IPv6 peer, else for an IPv4 peer, else None. The probe is a UDP
+/// socket `connect` (no packets are sent) followed by `local_addr`, which is how the OS
+/// picks a source address for a route. IPv6 is preferred: YouTube answers stream URLs
+/// bound to the egress address, and a dual-stack client whose connections race between
+/// families will mismatch half the time (googlevideo 302s, then 403s).
+pub fn preferred_local_address() -> Option<std::net::IpAddr> {
+    fn probe(bind: &str, target: &str) -> Option<std::net::IpAddr> {
+        let socket = std::net::UdpSocket::bind(bind).ok()?;
+        socket.connect(target).ok()?;
+        let addr = socket.local_addr().ok()?.ip();
+        (!addr.is_unspecified() && !addr.is_loopback()).then_some(addr)
+    }
+    probe("[::]:0", "[2606:4700:4700::1111]:80")
+        .filter(|a| a.is_ipv6())
+        .or_else(|| probe("0.0.0.0:0", "1.1.1.1:80").filter(|a| a.is_ipv4()))
+}
+
 pub fn sapisid_hash(sapisid: &str, origin: &str) -> String {
     use sha1::{Digest, Sha1};
     let ts = SystemTime::now()

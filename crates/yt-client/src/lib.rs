@@ -27,7 +27,7 @@ pub use error::{Error, Result};
 pub use models::{Format, PlayerResponse, SongHit, StreamingData};
 pub use pages::{AlbumCard, AlbumPage, ArtistCard, ArtistPage, Shelf};
 pub use session::{CookieJar, Session, SharedSession};
-pub use transport::{Auth, InnerTube, TransportConfig};
+pub use transport::{preferred_local_address, Auth, InnerTube, TransportConfig};
 
 /// Build a ready client: fetch the visitor id and the web config, then return a transport that
 /// uses them, and the web config itself (for the player script path). Anonymous unless the session
