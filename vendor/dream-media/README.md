@@ -82,9 +82,9 @@ Tests generate their media with the system `ffmpeg` and skip if it is not instal
 
 ## License
 
-AGPL-3.0 with additional attribution terms, matching Dream. See [LICENSE](LICENSE).
-
-Open-source projects can use this freely. Credit "Dream Media Handler",
-"Dream Engine" and Hunter Lehr in your documentation or about screen, with links
-to both repositories. Closed-source use requires a commercial license from the
-copyright holder: 1hunterlehr@gmail.com.
+Source-available under the [Blackwall License, Version 1.1](LICENSE). See
+[LICENSE](LICENSE) for the full terms. You can use, modify and share it,
+including as the basis of a fork. Public forks must credit "Dream Media Handler"
+by Hunter Lehr (Barusoup) (https://github.com/barusoup/dream-media), stay public
+in source form under the same license, and may not be sold, offered for money,
+or lock any feature behind a paywall.

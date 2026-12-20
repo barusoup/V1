@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Hunter Lehr (Barusoup)
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: LicenseRef-Blackwall-1.1
 
 //! End-to-end: a local upstream that honours ranges, a proxy in front of it, and a client reading
 //! through the proxy. Checks the bytes, the chunking the upstream sees, and the headers.

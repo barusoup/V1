@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Hunter Lehr (Barusoup)
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: LicenseRef-Blackwall-1.1
 
 //! The lookup against a stub server, so every provider answer can be scripted: a 401 for Boidu's
 //! uncached form, a 429 with `Retry-After`, an LRCLIB 500. Each test checks both what came back and

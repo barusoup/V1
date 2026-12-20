@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Hunter Lehr (Barusoup)
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: LicenseRef-Blackwall-1.1
 
 //! Discovering what YouTube expects from us right now: the visitor id, the web client version and
 //! the public API key. None of these are stable, so they are read from YouTube each run instead of

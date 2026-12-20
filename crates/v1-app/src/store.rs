@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Hunter Lehr (Barusoup)
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: LicenseRef-Blackwall-1.1
 
 //! Small file helpers the collection shares: a background writer, stable names for kept covers, and
 //! the clock.

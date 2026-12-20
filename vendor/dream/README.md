@@ -43,4 +43,4 @@ Contributor conventions: [`AGENTS.md`](AGENTS.md). BedFrame guide: [`docs/bedfra
 
 ## License
 
-AGPL-3.0 with additional attribution and commercial-license terms. See [`LICENSE`](LICENSE). Third-party assets: [`NOTICE`](NOTICE).
+Source-available under the [Blackwall License, Version 1.1](LICENSE). You can fork Dream, edit it, and publish your own version. Public forks must credit Dream Engine by Hunter Lehr (Barusoup) (https://github.com/barusoup/Dream), stay public in source form under the same license, and may not be sold, offered for money, or lock any feature behind a paywall. Third-party assets remain under their own licenses; see [`NOTICE`](NOTICE).

@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Hunter Lehr (Barusoup)
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: LicenseRef-Blackwall-1.1
 
 //! The small kit every screen is built from: a per-frame context, text that fits, icons, covers
 //! and the slider.

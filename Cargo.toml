@@ -16,7 +16,7 @@ members = [
 edition = "2021"
 version = "0.4.1"
 publish = false
-license = "AGPL-3.0-only"
+license = "LicenseRef-Blackwall-1.1"
 
 [workspace.dependencies]
 # Shared versions. Crates opt in with `dep.workspace = true`.

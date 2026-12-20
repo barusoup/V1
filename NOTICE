@@ -1,28 +1,29 @@
 V1
 Copyright (c) 2026 Hunter Lehr (Barusoup)
-https://github.com/barusoup/v1
+https://github.com/barusoup/V1
 
-V1 is a native YouTube Music client, licensed under the GNU Affero General
-Public License v3.0 with additional attribution terms. See LICENSE.
+V1 is a native YouTube Music client, licensed under the Blackwall License,
+Version 1.1. See LICENSE.
 
 
 Built on
 
   Dream Engine (including BedFrame)
   Copyright (c) 2026 Hunter Lehr (Barusoup)
-  https://github.com/barusoup/dream
-  Vendored in vendor/dream. Licensed AGPL-3.0 with additional terms,
+  https://github.com/barusoup/Dream
+  Vendored in vendor/dream. Licensed under the Blackwall License, Version 1.1,
   see vendor/dream/LICENSE.
 
   Dream Media Handler
   Copyright (c) 2026 Hunter Lehr (Barusoup)
   https://github.com/barusoup/dream-media
   Vendored in vendor/dream-media, with the changes described in
-  vendor/dream-media/README-v1.md. Licensed AGPL-3.0 with additional terms,
-  see vendor/dream-media/LICENSE.
+  vendor/dream-media/README-v1.md. Licensed under the Blackwall License,
+  Version 1.1, see vendor/dream-media/LICENSE.
 
   Dream Engine and Dream Media Handler are by the same author as V1. They
-  are released under the same license, so the whole program is AGPL-3.0.
+  use the same license, so the whole program is under the Blackwall License,
+  Version 1.1.
 
 
 Bundled fonts (vendor/dream/assets/fonts, compiled into Dream)

@@ -45,10 +45,10 @@ cargo run -p v1-app --release
 
 ## License
 
-V1 is free software licensed under the [GNU Affero General Public License v3.0](LICENSE), with
-additional attribution terms in the same file. You can use, modify and share it, including as the
-basis of a fork. Forks must remain open source, credit V1 and Barusoup, and not use the "V1" name
-or icon for their own product.
+V1 is source-available under the [Blackwall License, Version 1.1](LICENSE). You can use, modify and
+share it, including as the basis of a fork. Forks must stay public in source form under the same
+license, credit V1 and Barusoup, not charge money for the software or lock any feature behind a
+paywall, and not use the "V1" name or icon for their own product.
 
 ## Credits
 

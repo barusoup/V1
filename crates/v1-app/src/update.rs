@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Hunter Lehr (Barusoup)
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: LicenseRef-Blackwall-1.1
 
 //! Background updates. A worker thread checks GitHub shortly after launch and every few minutes
 //! after that. When a release is newer, it downloads and verifies the Windows setup immediately, so

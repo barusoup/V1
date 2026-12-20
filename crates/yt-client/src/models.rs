@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Hunter Lehr (Barusoup)
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: LicenseRef-Blackwall-1.1
 
 //! Typed views of the InnerTube responses we use. Only the fields the client reads are modelled,
 //! so an unknown field never breaks parsing.
